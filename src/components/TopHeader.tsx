@@ -74,7 +74,10 @@ export function TopHeader({
   };
 
   return (
-    <header className="sticky top-0 z-40 w-full bg-white dark:bg-[#131D31] border-b border-slate-200 dark:border-[#253553] px-3 sm:px-6 py-2.5">
+    <header
+      className="sticky top-0 z-40 w-full bg-white dark:bg-[#0B1526] border-b border-slate-200 dark:border-[#1E3350] px-3 sm:px-6 pb-2.5"
+      style={{ paddingTop: 'max(10px, env(safe-area-inset-top))' }}
+    >
       <div className="w-full flex items-center justify-between gap-2 sm:gap-4">
         {/* Left: Mobile Menu + Brand Crest */}
         <div className="flex items-center gap-2.5 min-w-0 shrink-0">
@@ -82,7 +85,7 @@ export function TopHeader({
             type="button"
             onClick={onToggleMobileMenu}
             aria-label="Open navigation menu"
-            className="lg:hidden w-10 h-10 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] flex items-center justify-center text-slate-700 dark:text-slate-200"
+            className="lg:hidden w-10 h-10 rounded-xl bg-slate-100 dark:bg-[#0C2D48] border border-slate-200 dark:border-[#22D3EE]/50 flex items-center justify-center text-sky-600 dark:text-[#22D3EE]"
           >
             <Menu className="w-5 h-5" />
           </button>
@@ -105,7 +108,7 @@ export function TopHeader({
 
         {/* Middle: Search Bar (Desktop/Tablet) */}
         <div className="hidden md:flex flex-1 max-w-md relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-[#38BDF8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={searchQuery}
@@ -156,7 +159,7 @@ export function TopHeader({
                 setNotifOpen((o) => !o);
               }}
               aria-label="Notifications"
-              className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-slate-700 dark:text-slate-200 flex items-center justify-center relative"
+              className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#1F1A10] border border-slate-200 dark:border-[#F59E0B]/50 text-amber-600 dark:text-[#FBBF24] flex items-center justify-center relative"
             >
               <Bell className="w-4 h-4" />
               {(session?.pinnedAnnouncement || session?.isPollActive || isScheduled) && (
@@ -308,7 +311,7 @@ export function TopHeader({
                 onClick={logout}
                 title="Sign Out"
                 aria-label="Sign Out"
-                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-slate-700 dark:text-slate-200 hover:text-[#F43F5E] flex items-center justify-center"
+                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-[#2A121D] border border-slate-200 dark:border-[#F43F5E]/50 text-rose-600 dark:text-[#FB7185] hover:bg-rose-50 dark:hover:bg-[#3F1324] flex items-center justify-center"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -328,7 +331,7 @@ export function TopHeader({
 
       {/* Mobile Search Row */}
       <div className="mt-2 md:hidden relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <Search className="w-4 h-4 text-[#38BDF8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           type="text"
           value={searchQuery}

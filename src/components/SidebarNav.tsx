@@ -111,8 +111,11 @@ export function SidebarNav({
         </div>
       )}
 
-      {/* Mobile Compact Bottom Tab Bar */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white dark:bg-[#131D31] border-t border-slate-200 dark:border-[#253553] grid grid-cols-5 px-1 py-1">
+      {/* Mobile Compact Bottom Tab Bar with generous safe-area clearance above floating Netlify badge */}
+      <nav
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white dark:bg-[#131D31] border-t-2 border-slate-200 dark:border-[#253553] grid grid-cols-5 px-1.5 pt-1.5"
+        style={{ paddingBottom: 'max(2.75rem, calc(env(safe-area-inset-bottom) + 2.25rem))' }}
+      >
         {[
           { id: 'dashboard' as const, label: 'Home', icon: LayoutDashboard },
           { id: 'live_room' as const, label: 'Live', icon: Radio },
@@ -127,12 +130,14 @@ export function SidebarNav({
               key={item.id}
               type="button"
               onClick={() => handleSelect(item.id)}
-              className={`min-h-[46px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold ${
-                active ? 'text-amber-600 dark:text-[#F5B942]' : 'text-slate-500 dark:text-slate-400'
+              className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-extrabold transition-colors ${
+                active
+                  ? 'bg-[#F5B942]/15 text-amber-600 dark:text-[#F5B942]'
+                  : 'text-slate-600 dark:text-slate-300'
               }`}
             >
-              <Icon className="w-4 h-4" />
-              <span>{item.label}</span>
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="leading-none">{item.label}</span>
             </button>
           );
         })}

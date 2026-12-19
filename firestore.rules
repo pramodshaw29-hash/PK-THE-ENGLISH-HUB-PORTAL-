@@ -100,12 +100,12 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'title', 'videoId', 'videoTitle', 'videoDescription',
-          'scheduleText', 'sessionStatus', 'liveStartedAtMs',
+          'scheduleText', 'sessionStatus', 'activeLiveChatId', 'liveBroadcastContent', 'liveStartedAtMs',
           'isPollActive', 'currentQuestionNo', 'currentSlidePage',
           'pollStartedAt', 'pollStartedAtMs', 'timerSeconds', 'pointsPerQuestion',
           'questionFormat', 'negativeMarking', 'negativePoints',
           'blindMode', 'streakMultiplier', 'ytChatPollIntervalSec',
-          'mirrorChatDuringPollOff', 'deletedChatMessageIds',
+          'mirrorChatDuringPollOff', 'portalChatVotePickup', 'deletedChatMessageIds',
           'pinnedAnnouncement', 'explanationPopup', 'podiumVisible', 'mutedUsers',
           'profanityList', 'questionStats', 'showResult', 'revealedCorrectOption',
           'questionPrompt', 'counts', 'fastestResponders',
@@ -118,6 +118,8 @@ service cloud.firestore {
         && (!('videoDescription' in data) || (data.videoDescription is string && data.videoDescription.size() <= 5000))
         && (!('scheduleText' in data) || (data.scheduleText is string && data.scheduleText.size() <= 300))
         && (!('sessionStatus' in data) || (data.sessionStatus in ['idle', 'scheduled', 'live', 'recorded']))
+        && (!('activeLiveChatId' in data) || (data.activeLiveChatId is string && data.activeLiveChatId.size() <= 200))
+        && (!('liveBroadcastContent' in data) || (data.liveBroadcastContent in ['live', 'upcoming', 'none']))
         && (!('liveStartedAtMs' in data) || (data.liveStartedAtMs is number && data.liveStartedAtMs >= 0))
         && data.isPollActive is bool
         && data.currentQuestionNo is int && data.currentQuestionNo >= 1 && data.currentQuestionNo <= 500
@@ -133,6 +135,7 @@ service cloud.firestore {
         && (!('streakMultiplier' in data) || (data.streakMultiplier is bool))
         && (!('ytChatPollIntervalSec' in data) || (data.ytChatPollIntervalSec is number && data.ytChatPollIntervalSec >= 5 && data.ytChatPollIntervalSec <= 60))
         && (!('mirrorChatDuringPollOff' in data) || (data.mirrorChatDuringPollOff is bool))
+        && (!('portalChatVotePickup' in data) || (data.portalChatVotePickup is bool))
         && (!('deletedChatMessageIds' in data) || (data.deletedChatMessageIds is list && data.deletedChatMessageIds.size() <= 200 && (data.deletedChatMessageIds.size() == 0 || data.deletedChatMessageIds[0] is string)))
         && (!('pinnedAnnouncement' in data) || (data.pinnedAnnouncement is string && data.pinnedAnnouncement.size() <= 300))
         && (!('explanationPopup' in data) || (data.explanationPopup is string && data.explanationPopup.size() <= 600))

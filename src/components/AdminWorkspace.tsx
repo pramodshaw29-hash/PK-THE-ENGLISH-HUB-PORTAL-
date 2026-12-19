@@ -42,6 +42,8 @@ import {
   Gauge,
 } from 'lucide-react';
 import {
+  addDoc,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -72,9 +74,19 @@ import {
   getYouTubeThumbnailUrl,
   loadTodayYtQuota,
   normalizeHandle,
+  parseAnswerOption,
   parseQuestionBankCsv,
   recalculateQuestionNumbers,
 } from '../lib/utils';
+import {
+  fetchLiveChatMessagesDirect,
+  fetchVideoLiveDetailsDirect,
+  loadLocalYtSettings,
+  sanitizeApiKey,
+  sanitizeChannelInput,
+  saveLocalYtSettings,
+  validateChannelDirect,
+} from '../lib/youtubeDirectApi';
 import type {
   AnswerKeyEntry,
   ChannelConfig,
@@ -85,6 +97,7 @@ import type {
   PollAnswer,
   PollCounts,
   PollOption,
+  PortalChatMessage,
   QuestionAccuracyStat,
   QuestionBankItem,
   QuestionFormat,
@@ -94,6 +107,7 @@ import type {
   StudentDoubt,
 } from '../types';
 import { SmartboardCanvas } from './SmartboardCanvas';
+import { VisualAnswerKeyPanel } from './VisualAnswerKeyPanel';
 import { SetupConfigModal } from './SetupConfigModal';
 
 type AdminTab = 'controls' | 'smartboard' | 'answer_key' | 'analytics' | 'students' | 'moderation';
@@ -141,16 +155,19 @@ export function AdminWorkspace({
   const [customPoints, setCustomPoints] = useState(String(session?.pointsPerQuestion || 50));
   const [customTimer, setCustomTimer] = useState(String(session?.timerSeconds || 30));
 
-  // Optional Advanced API Settings (Collapsed by default)
+  // Optional Advanced API Settings (Direct Client-Side YouTube Data API v3)
+  const localYtInit = useMemo(() => loadLocalYtSettings(), []);
   const [channelInput, setChannelInput] = useState(
-    channel.channelUrl || channel.channelHandle || 'https://www.youtube.com/@pktheenglishhub'
+    localYtInit.channelInput || channel.channelUrl || channel.channelHandle || 'https://www.youtube.com/@pktheenglishhub'
   );
-  const [youtubeApiKey, setYoutubeApiKey] = useState('');
+  const [youtubeApiKey, setYoutubeApiKey] = useState(localYtInit.youtubeApiKey || '');
   const [showApiKey, setShowApiKey] = useState(false);
   const [syncLoading, setSyncLoading] = useState(false);
+  const [manualFetchLoading, setManualFetchLoading] = useState(false);
   const [liveActionLoading, setLiveActionLoading] = useState(false);
   const [liveStatusFeedback, setLiveStatusFeedback] = useState<string | null>(null);
-  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<{ tone: 'ok' | 'error' | 'warn'; text: string } | null>(null);
+  const [manualFetchFeedback, setManualFetchFeedback] = useState<{ tone: 'ok' | 'error' | 'warn'; text: string } | null>(null);
 
   // Moderation State
   const [profanityInput, setProfanityInput] = useState((session?.profanityList || ['spam', 'scam']).join(', '));
@@ -177,29 +194,47 @@ export function AdminWorkspace({
   const [questionBank, setQuestionBank] = useState<QuestionBankItem[]>([]);
   const [manualCorrectText, setManualCorrectText] = useState('A');
 
-  // Analytics & Unified Voting + Quota Protection State
+  // Analytics & Unified Voting + Quota Protection + Diagnostics State
   const [currentAnswers, setCurrentAnswers] = useState<PollAnswer[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [ytPollStatus, setYtPollStatus] = useState<string>('Idle');
   const [quotaUsedToday, setQuotaUsedToday] = useState<number>(() => loadTodayYtQuota());
   const [ytApiPausedReason, setYtApiPausedReason] = useState<string | null>(null);
+  const [activeLiveChatId, setActiveLiveChatId] = useState<string>(session?.activeLiveChatId || '');
+  const [liveBroadcastContent, setLiveBroadcastContent] = useState<'live' | 'upcoming' | 'none' | ''>(
+    session?.liveBroadcastContent || ''
+  );
+  const [lastSyncTimeLabel, setLastSyncTimeLabel] = useState<string>('--:--:--');
+  const [ytCommentsLoadedCount, setYtCommentsLoadedCount] = useState<number>(0);
+  const [ytVotesCountedTotal, setYtVotesCountedTotal] = useState<number>(0);
   const [ytPollIntervalSec, setYtPollIntervalSec] = useState<6 | 10 | 15>(
-    (session?.ytChatPollIntervalSec === 6 || session?.ytChatPollIntervalSec === 15
-      ? session.ytChatPollIntervalSec
-      : 10)
+    localYtInit.ytPollIntervalSec ||
+      (session?.ytChatPollIntervalSec === 6 || session?.ytChatPollIntervalSec === 15
+        ? session.ytChatPollIntervalSec
+        : 10)
   );
   const [mirrorDuringPollOff, setMirrorDuringPollOff] = useState<boolean>(
-    session?.mirrorChatDuringPollOff ?? true
+    localYtInit.mirrorDuringPollOff ?? session?.mirrorChatDuringPollOff ?? true
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
+  const [portalChatMessages, setPortalChatMessages] = useState<Array<PortalChatMessage & { id: string }>>([]);
+  const [syncedYtMessages, setSyncedYtMessages] = useState<ChatMessage[]>([]);
+  const processedPortalVoteIdsRef = useRef<Set<string>>(new Set());
 
   const ytPageTokenRef = useRef<string>('');
   const ytChatCacheRef = useRef<ChatMessage[]>([]);
   const ytVotedIdsRef = useRef<Set<string>>(new Set());
+  const ytFirstFetchDoneForChatRef = useRef<string>('');
+  const ytActiveChatIdRef = useRef<string>(session?.activeLiveChatId || '');
+  const ytGraceTimerRef = useRef<number | null>(null);
+  const ytPollingInFlightRef = useRef<boolean>(false);
   const currentAnswersRef = useRef<PollAnswer[]>([]);
   const lastAggregatePushRef = useRef<number>(0);
   const autoStoppingRef = useRef<boolean>(false);
+  const sessionRef = useRef<QuizSession | null>(session);
+  sessionRef.current = session;
+  ytActiveChatIdRef.current = activeLiveChatId;
 
   // Strict guard inside component: render nothing for non-owners
   if (!isAdmin) return null;
@@ -228,22 +263,48 @@ export function AdminWorkspace({
     void saveSmartboardSlides(slides);
   }, [slides]);
 
-  // Load saved Admin API Key (optional advanced feature)
+  // Load saved Admin API Key (Owner-only Firestore + localStorage fallback)
   useEffect(() => {
     if (!user) return;
     getDoc(doc(db, 'portal_config', 'admin_secrets'))
       .then((snap) => {
         if (snap.exists()) {
-          const data = snap.data() as { youtubeApiKey?: string };
-          if (data.youtubeApiKey) setYoutubeApiKey(data.youtubeApiKey);
+          const data = snap.data() as { youtubeApiKey?: string; chatPollIntervalMs?: number };
+          if (data.youtubeApiKey) {
+            setYoutubeApiKey(sanitizeApiKey(data.youtubeApiKey));
+          }
+          if (data.chatPollIntervalMs === 6000 || data.chatPollIntervalMs === 10000 || data.chatPollIntervalMs === 15000) {
+            setYtPollIntervalSec((data.chatPollIntervalMs / 1000) as 6 | 10 | 15);
+          }
         }
       })
       .catch(() => {});
   }, [user]);
 
-  // Load Answer Key & Question Bank from Firestore
+  // Keep activeLiveChatId & liveBroadcastContent mirrored from session updates
+  useEffect(() => {
+    if (session?.activeLiveChatId !== undefined) {
+      setActiveLiveChatId(session.activeLiveChatId || '');
+    }
+    if (session?.liveBroadcastContent) {
+      setLiveBroadcastContent(session.liveBroadcastContent);
+    }
+  }, [session?.activeLiveChatId, session?.liveBroadcastContent]);
+
+  // Load Answer Key & Question Bank from Firestore (with localStorage fallback)
   useEffect(() => {
     if (!user) return;
+    try {
+      const localRaw = localStorage.getItem(`pk_answer_key_${sessionId}`);
+      if (localRaw) {
+        const parsed = JSON.parse(localRaw) as AnswerKeyEntry[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setAnswerKeyEntries(recalculateQuestionNumbers(parsed));
+        }
+      }
+    } catch {
+      // ignore
+    }
     getDoc(doc(db, 'sessions', sessionId, 'answer_key', 'sheet'))
       .then((snap) => {
         if (snap.exists()) {
@@ -464,6 +525,82 @@ export function AdminWorkspace({
     return () => unsub();
   }, [sessionId, user]);
 
+  // Listen to Portal Chat (for Smartboard Floating Chat + Owner backup A/B/C/D vote pickup!)
+  useEffect(() => {
+    if (!user) return;
+    const qChat = query(
+      collection(db, 'sessions', sessionId, 'portal_chat'),
+      orderBy('createdAt', 'desc'),
+      limit(50)
+    );
+    const unsub = onSnapshot(
+      qChat,
+      (snap) => {
+        const docs = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as PortalChatMessage) }))
+          .reverse();
+        setPortalChatMessages(docs);
+
+        // Backup Portal Chat A/B/C/D vote pickup (Default: ON)
+        const s = sessionRef.current;
+        if (!s || !s.isPollActive || s.portalChatVotePickup === false) return;
+        const pollStartMs = getTimestampMs(s.pollStartedAt) || s.pollStartedAtMs || 0;
+        if (pollStartMs <= 0) return;
+        const mutedList = s.mutedUsers || [];
+        const qNum = s.currentQuestionNo || 1;
+
+        for (const msg of docs) {
+          if (msg.role === 'owner' || msg.source !== 'portal') continue;
+          const dedupKey = `${qNum}_${msg.id}`;
+          if (processedPortalVoteIdsRef.current.has(dedupKey)) continue;
+          const parsedOpt = parseAnswerOption(msg.text || '');
+          if (!parsedOpt) continue;
+          const msgMs = getTimestampMs(msg.createdAt);
+          if (msgMs <= 0 || msgMs < pollStartMs - 1000) continue;
+          if (mutedList.includes(msg.userId) || mutedList.includes(msg.displayName)) continue;
+
+          processedPortalVoteIdsRef.current.add(dedupKey);
+          const ansId = `q${qNum}_web_${msg.userId}`;
+          const ansRef = doc(db, 'sessions', sessionId, 'answers', ansId);
+          getDoc(ansRef)
+            .then((existing) => {
+              if (existing.exists()) return; // First valid vote wins!
+              const speedMs = Math.max(50, Math.min(300000, msgMs - pollStartMs));
+              return setDoc(ansRef, {
+                userId: msg.userId,
+                displayName: (msg.displayName || 'Student').slice(0, 100),
+                questionNo: qNum,
+                option: parsedOpt,
+                source: 'portal',
+                responseMs: speedMs,
+                submittedAt: serverTimestamp(),
+                createdAt: serverTimestamp(),
+              });
+            })
+            .catch(() => {});
+        }
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [sessionId, user]);
+
+  // Listen to mirrored YT Chat feed so Smartboard Floating Chat shows real comments immediately
+  useEffect(() => {
+    if (!user) return;
+    const unsub = onSnapshot(
+      doc(db, 'sessions', sessionId, 'chat_feed', 'latest'),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as { messages?: ChatMessage[] };
+          setSyncedYtMessages((data.messages || []).slice(-50));
+        }
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [sessionId, user]);
+
   // Map UID -> { points, rank, lastAdjustReason }
   const leaderboardByUid = useMemo(() => {
     const map = new Map<string, { points: number; rank: number | null; entry: LeaderboardEntry }>();
@@ -628,7 +765,11 @@ export function AdminWorkspace({
       questionStats: nextStats,
       updatedAt: serverTimestamp(),
     })
-      .then(() => scoreYtVotersForQuestion(chosenCorrect, currentQ, currentAnswers))
+      .then(async () => {
+        await scoreYtVotersForQuestion(chosenCorrect, currentQ, currentAnswers);
+        // Schedule ONE 9s Grace Period final YouTube chat fetch so last-second comments aren't lost
+        scheduleGraceFetchForClosedPoll(currentQ, startedAt, chosenCorrect);
+      })
       .catch(() => {})
       .finally(() => {
         autoStoppingRef.current = false;
@@ -668,78 +809,356 @@ export function AdminWorkspace({
     ytVotedIdsRef.current.clear();
   }, [currentQ]);
 
-  // Single-Poller SCHEDULED -> Auto-LIVE Watcher (1 quota unit every 20s when API Key configured)
+  // Track blocked student normalized YT handles so blocked students' YT votes are ignored
+  const blockedYtHandlesSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const st of students) {
+      if (st.status === 'blocked') {
+        const norm = normalizeHandle(st.ytHandle);
+        if (norm) set.add(norm);
+        const nameNorm = normalizeHandle(st.displayName);
+        if (nameNorm) set.add(nameNorm);
+      }
+    }
+    return set;
+  }, [students]);
+
+  const ytVotesCountedForCurrentQ = useMemo(
+    () => currentAnswers.filter((a) => a.source === 'yt_chat').length,
+    [currentAnswers]
+  );
+
+  // Sync live video details & activeLiveChatId directly from YouTube Data API v3 (Owner only)
+  const resolveAndSaveVideoLiveChat = async (
+    vid: string,
+    rawKey: string
+  ): Promise<{ ok: boolean; chatId: string; broadcast: 'live' | 'upcoming' | 'none'; reason?: string; errorCode?: string }> => {
+    const cleanKey = sanitizeApiKey(rawKey);
+    if (!vid || !cleanKey) {
+      return { ok: false, chatId: '', broadcast: 'none', reason: 'Missing Video ID or API Key.' };
+    }
+    const details = await fetchVideoLiveDetailsDirect(vid, cleanKey);
+    setQuotaUsedToday(addTodayYtQuota(details.quotaUnits));
+
+    if (!details.ok) {
+      return {
+        ok: false,
+        chatId: '',
+        broadcast: 'none',
+        reason: details.reason || 'Failed to inspect video.',
+        errorCode: details.errorCode,
+      };
+    }
+
+    const broadcast = details.liveBroadcastContent || 'none';
+    const nextChatId = details.activeLiveChatId || '';
+
+    // Reset pageToken & first-fetch baseline if chat ID changed
+    if (nextChatId !== ytActiveChatIdRef.current) {
+      ytPageTokenRef.current = '';
+      ytFirstFetchDoneForChatRef.current = '';
+    }
+
+    setActiveLiveChatId(nextChatId);
+    setLiveBroadcastContent(broadcast);
+
+    await updateDoc(doc(db, 'sessions', sessionId), {
+      activeLiveChatId: nextChatId,
+      liveBroadcastContent: broadcast,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+
+    return { ok: true, chatId: nextChatId, broadcast };
+  };
+
+  // Core single YouTube Live Chat fetch + optional vote counting helper (ZERO overlapping calls!)
+  const runSingleYtChatFetch = async (opts: {
+    chatId: string;
+    apiKey: string;
+    allowVoting: boolean;
+    qNo: number;
+    pollStartMs: number;
+    isManual?: boolean;
+    scoreAfterCorrectOpt?: string;
+  }): Promise<{
+    ok: boolean;
+    pollingIntervalMillis: number;
+    newComments: number;
+    newVotes: number;
+    errorCode?: string;
+    reason?: string;
+  }> => {
+    if (ytPollingInFlightRef.current && !opts.isManual) {
+      return { ok: true, pollingIntervalMillis: ytPollIntervalSec * 1000, newComments: 0, newVotes: 0 };
+    }
+    ytPollingInFlightRef.current = true;
+
+    try {
+      const res = await fetchLiveChatMessagesDirect({
+        activeLiveChatId: opts.chatId,
+        apiKey: opts.apiKey,
+        pageToken: ytPageTokenRef.current,
+      });
+
+      setQuotaUsedToday(addTodayYtQuota(res.quotaUnits));
+      const nowTimeStr = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+
+      if (!res.ok) {
+        if (
+          res.errorCode &&
+          ['quotaExceeded', 'forbidden', 'ipRefererBlocked', 'keyInvalid', 'accessNotConfigured', 'liveChatDisabled', 'liveChatEnded'].includes(
+            res.errorCode
+          )
+        ) {
+          setYtApiPausedReason(
+            `${res.reason || res.errorCode}`
+          );
+        }
+        setYtPollStatus(`Error: ${res.errorCode || res.status}`);
+        return {
+          ok: false,
+          pollingIntervalMillis: Math.max(15000, res.pollingIntervalMillis || 15000),
+          newComments: 0,
+          newVotes: 0,
+          errorCode: res.errorCode,
+          reason: res.reason,
+        };
+      }
+
+      setLastSyncTimeLabel(nowTimeStr);
+      const isBaselineFetch = ytFirstFetchDoneForChatRef.current !== opts.chatId;
+      if (isBaselineFetch) {
+        ytFirstFetchDoneForChatRef.current = opts.chatId;
+      }
+
+      if (res.nextPageToken) {
+        ytPageTokenRef.current = res.nextPageToken;
+      }
+
+      const deletedIds = new Set(sessionRef.current?.deletedChatMessageIds || []);
+      const incomingMsgs = res.messages.filter((m) => !deletedIds.has(m.id));
+      let newVotesCount = 0;
+
+      if (incomingMsgs.length > 0) {
+        const merged = [...ytChatCacheRef.current, ...incomingMsgs]
+          .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx && !deletedIds.has(m.id))
+          .slice(-50);
+        ytChatCacheRef.current = merged;
+        setYtCommentsLoadedCount(merged.length);
+
+        await setDoc(doc(db, 'sessions', sessionId, 'chat_feed', 'latest'), {
+          messages: merged,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        setYtCommentsLoadedCount(ytChatCacheRef.current.length);
+      }
+
+      // Count A/B/C/D votes ONLY when allowed (Poll ON or Grace Period fetch) and NOT on the very first baseline load
+      const shouldCountVotes = opts.allowVoting && opts.pollStartMs > 0 && (!isBaselineFetch || opts.isManual);
+      const addedAnswersForGrace: PollAnswer[] = [];
+
+      if (shouldCountVotes && incomingMsgs.length > 0) {
+        const cutoffMs = opts.pollStartMs - 1500;
+        const mutedList = sessionRef.current?.mutedUsers || [];
+
+        for (const msg of incomingMsgs) {
+          if (!msg.parsedOption || !msg.authorChannelId) continue;
+
+          // Ignore pre-poll historical messages (1.5s clock-skew cushion)
+          const msgTime = Date.parse(msg.publishedAt);
+          if (!Number.isFinite(msgTime) || msgTime < cutoffMs) continue;
+
+          const authorNorm = normalizeHandle(msg.author);
+          const safeChanId = msg.authorChannelId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+          if (!safeChanId) continue;
+
+          // Respect muted & blocked users
+          if (
+            blockedYtHandlesSet.has(authorNorm) ||
+            mutedList.includes(safeChanId) ||
+            mutedList.includes(msg.author)
+          ) {
+            continue;
+          }
+
+          // Anti-duplicate: skip YT vote if linked portal student already voted on Web
+          const linkedUid = ytHandleToUidMap.get(authorNorm);
+          if (
+            linkedUid &&
+            currentAnswersRef.current.some((a) => a.userId === linkedUid && a.source === 'portal')
+          ) {
+            continue;
+          }
+
+          // Unique key yt_{authorChannelId} per question (first valid vote wins)
+          const voterKey = `yt_${safeChanId}`;
+          const dedupeKey = `${opts.qNo}_${voterKey}`;
+          if (ytVotedIdsRef.current.has(dedupeKey)) continue;
+          ytVotedIdsRef.current.add(dedupeKey);
+
+          const responseMs = Math.max(50, Math.min(300000, msgTime - opts.pollStartMs));
+          const answerId = `q${opts.qNo}_${voterKey}`;
+          const answerRef = doc(db, 'sessions', sessionId, 'answers', answerId);
+          const existingAns = await getDoc(answerRef);
+          if (!existingAns.exists()) {
+            const payload: PollAnswer = {
+              userId: voterKey,
+              displayName: (msg.author || 'YT Viewer').slice(0, 100),
+              questionNo: opts.qNo,
+              option: msg.parsedOption,
+              source: 'yt_chat',
+              responseMs,
+              submittedAt: serverTimestamp(),
+              createdAt: serverTimestamp(),
+            };
+            await setDoc(answerRef, payload);
+            addedAnswersForGrace.push(payload);
+            newVotesCount += 1;
+            setYtVotesCountedTotal((prev) => prev + 1);
+          }
+        }
+      }
+
+      if (opts.scoreAfterCorrectOpt && addedAnswersForGrace.length > 0) {
+        const mergedGrace = [...currentAnswersRef.current, ...addedAnswersForGrace];
+        await scoreYtVotersForQuestion(opts.scoreAfterCorrectOpt, opts.qNo, mergedGrace);
+      }
+
+      setYtPollStatus(
+        opts.allowVoting
+          ? `Active · ${incomingMsgs.length} new (${newVotesCount} votes)`
+          : `Mirroring · ${incomingMsgs.length} new`
+      );
+
+      return {
+        ok: true,
+        pollingIntervalMillis: res.pollingIntervalMillis,
+        newComments: incomingMsgs.length,
+        newVotes: newVotesCount,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Live chat fetch failed';
+      setYtPollStatus('Error');
+      return {
+        ok: false,
+        pollingIntervalMillis: 15000,
+        newComments: 0,
+        newVotes: 0,
+        errorCode: 'exception',
+        reason: msg,
+      };
+    } finally {
+      ytPollingInFlightRef.current = false;
+    }
+  };
+
+  // Schedule ONE final 9-second Grace Period fetch after poll timer ends so last-second YT comments count
+  const scheduleGraceFetchForClosedPoll = (qNo: number, pollStartMs: number, chosenCorrect: string) => {
+    if (ytGraceTimerRef.current) {
+      window.clearTimeout(ytGraceTimerRef.current);
+      ytGraceTimerRef.current = null;
+    }
+    const cleanKey = sanitizeApiKey(youtubeApiKey);
+    const chatId = ytActiveChatIdRef.current;
+    if (!cleanKey || !chatId || ytApiPausedReason) return;
+
+    setYtPollStatus('9s Grace Fetch scheduled...');
+    ytGraceTimerRef.current = window.setTimeout(() => {
+      ytGraceTimerRef.current = null;
+      void runSingleYtChatFetch({
+        chatId,
+        apiKey: cleanKey,
+        allowVoting: true,
+        qNo,
+        pollStartMs,
+        scoreAfterCorrectOpt: chosenCorrect,
+      });
+    }, 9000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (ytGraceTimerRef.current) {
+        window.clearTimeout(ytGraceTimerRef.current);
+        ytGraceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Single-Poller SCHEDULED -> Auto-LIVE Watcher (direct HTTPS videos.list every 20s)
   useEffect(() => {
     const vid = session?.videoId || extractedVideoId;
-    if (session?.sessionStatus !== 'scheduled' || !vid || !youtubeApiKey.trim() || ytApiPausedReason) {
+    const cleanKey = sanitizeApiKey(youtubeApiKey);
+    if (session?.sessionStatus !== 'scheduled' || !vid || !cleanKey || ytApiPausedReason) {
       return;
     }
 
     let cancelled = false;
-    const checkBroadcastLive = async () => {
-      try {
-        const res = await fetch('/api/youtube/video', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-youtube-api-key': youtubeApiKey.trim(),
-          },
-          body: JSON.stringify({ videoId: vid }),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          isLiveNow?: boolean;
-          quotaUnits?: number;
-          errorCode?: string | null;
-          reason?: string;
-        };
-        if (cancelled) return;
-        setQuotaUsedToday(addTodayYtQuota(data.quotaUnits || 1));
+    let timerId: number | null = null;
 
-        if (data.errorCode === 'quotaExceeded' || data.errorCode === 'forbidden') {
-          setYtApiPausedReason(
-            data.reason || 'YouTube API quota paused. Portal Chat & Website Poll continue normally.'
-          );
+    const checkBroadcastLive = async () => {
+      const info = await resolveAndSaveVideoLiveChat(vid, cleanKey);
+      if (cancelled) return;
+
+      if (!info.ok) {
+        if (
+          info.errorCode &&
+          ['quotaExceeded', 'forbidden', 'ipRefererBlocked', 'keyInvalid', 'accessNotConfigured'].includes(
+            info.errorCode
+          )
+        ) {
+          setYtApiPausedReason(info.reason || info.errorCode);
           return;
         }
+      } else if (info.broadcast === 'live') {
+        await updateDoc(doc(db, 'sessions', sessionId), {
+          sessionStatus: 'live',
+          liveStartedAtMs: Date.now(),
+          activeLiveChatId: info.chatId,
+          liveBroadcastContent: 'live',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        setLiveStatusFeedback(
+          info.chatId
+            ? `YouTube stream went LIVE (${vid})! YT Chat Connected automatically.`
+            : `YouTube stream went LIVE (${vid}), but Live Chat is disabled on this video.`
+        );
+        return;
+      }
 
-        if (data.ok && data.isLiveNow) {
-          await updateDoc(doc(db, 'sessions', sessionId), {
-            sessionStatus: 'live',
-            liveStartedAtMs: Date.now(),
-            updatedAt: serverTimestamp(),
-          });
-          setLiveStatusFeedback(
-            `YouTube stream went LIVE (${vid})! Waiting room automatically switched to LIVE CLASS ON.`
-          );
-        }
-      } catch {
-        // silent retry on next tick
+      if (!cancelled) {
+        timerId = window.setTimeout(checkBroadcastLive, 20000);
       }
     };
 
-    checkBroadcastLive();
-    const timer = window.setInterval(checkBroadcastLive, 20000);
+    void checkBroadcastLive();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timerId) window.clearTimeout(timerId);
     };
   }, [session?.sessionStatus, session?.videoId, extractedVideoId, youtubeApiKey, ytApiPausedReason, sessionId]);
 
-  // Marathon Quota-Protected YouTube Live Chat Poller (Owner-only single poller)
+  // Sequential setTimeout YouTube Live Chat Poller (Owner-only single poller, NEVER overlapping setInterval)
   useEffect(() => {
     const vid = session?.videoId || extractedVideoId;
+    const cleanKey = sanitizeApiKey(youtubeApiKey);
     const isLive = session?.sessionStatus === 'live';
     const isPollOn = Boolean(session?.isPollActive);
 
-    if (!isLive || !vid || !youtubeApiKey.trim()) {
+    if (!isLive || !vid || !cleanKey) {
       setYtPollStatus(
         isLive
-          ? youtubeApiKey.trim()
+          ? cleanKey
             ? 'No Video Linked'
             : 'Portal Chat Active (No YT API Key)'
           : session?.sessionStatus === 'scheduled'
-            ? 'Waiting Room (Watching for Live)'
+            ? 'Scheduled (Auto-checking every 20s)'
             : 'Offline / Idle'
       );
       return;
@@ -756,131 +1175,76 @@ export function AdminWorkspace({
     }
 
     let cancelled = false;
-    const pollChat = async () => {
-      try {
-        const res = await fetch('/api/youtube/livechat', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-youtube-api-key': youtubeApiKey.trim(),
-          },
-          body: JSON.stringify({ videoId: vid, pageToken: ytPageTokenRef.current }),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          reason?: string;
-          errorCode?: string | null;
-          quotaUnits?: number;
-          nextPageToken?: string;
-          messages?: ChatMessage[];
-        };
-        if (cancelled) return;
-        setQuotaUsedToday(addTodayYtQuota(data.quotaUnits ?? 5));
+    let timeoutId: number | null = null;
 
-        if (!data.ok) {
+    const loop = async () => {
+      if (cancelled) return;
+      let chatId = ytActiveChatIdRef.current;
+
+      if (!chatId) {
+        const resolved = await resolveAndSaveVideoLiveChat(vid, cleanKey);
+        if (cancelled) return;
+        if (!resolved.ok) {
           if (
-            data.errorCode &&
-            ['quotaExceeded', 'forbidden', 'liveChatDisabled', 'liveChatEnded'].includes(data.errorCode)
+            resolved.errorCode &&
+            ['quotaExceeded', 'forbidden', 'ipRefererBlocked', 'keyInvalid', 'accessNotConfigured'].includes(
+              resolved.errorCode
+            )
           ) {
-            setYtApiPausedReason(
-              data.reason ||
-                'YouTube API quota exceeded or chat unavailable. Portal Chat & Website Poll continue normally.'
-            );
+            setYtApiPausedReason(resolved.reason || resolved.errorCode);
+            return;
           }
-          setYtPollStatus(data.reason || 'Chat sync paused');
+          setYtPollStatus(resolved.reason || 'Waiting for activeLiveChatId');
+          timeoutId = window.setTimeout(loop, 20000);
           return;
         }
-
-        if (data.nextPageToken) ytPageTokenRef.current = data.nextPageToken;
-        const deletedIds = new Set(session?.deletedChatMessageIds || []);
-        const incomingMsgs = (data.messages || []).filter((m) => !deletedIds.has(m.id));
-        setYtPollStatus(
-          isPollOn
-            ? `Synced (${incomingMsgs.length} new · ${ytPollIntervalSec}s)`
-            : `Mirroring Chat (Poll OFF · 18s)`
-        );
-
-        if (incomingMsgs.length > 0) {
-          const merged = [...ytChatCacheRef.current, ...incomingMsgs]
-            .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx && !deletedIds.has(m.id))
-            .slice(-50);
-          ytChatCacheRef.current = merged;
-
-          await setDoc(doc(db, 'sessions', sessionId, 'chat_feed', 'latest'), {
-            messages: merged,
-            updatedAt: serverTimestamp(),
-          });
-
-          // STRICT RULE: Count A/B/C/D votes ONLY when isPollActive === true
-          if (!isPollOn) return;
-
-          const pollStartMs = getTimestampMs(session?.pollStartedAt) || session?.pollStartedAtMs || Date.now();
-          for (const msg of incomingMsgs) {
-            if (!msg.parsedOption || !msg.authorChannelId) continue;
-
-            // Reject chat messages sent before the poll started
-            const msgTime = new Date(msg.publishedAt).getTime();
-            if (Number.isFinite(msgTime) && pollStartMs > 0 && msgTime < pollStartMs) {
-              continue;
-            }
-
-            // Anti-duplicate check: skip YT vote if student linked this YT handle and already voted on Web
-            const linkedUid = ytHandleToUidMap.get(normalizeHandle(msg.author));
-            if (
-              linkedUid &&
-              currentAnswersRef.current.some((a) => a.userId === linkedUid && a.source === 'portal')
-            ) {
-              continue;
-            }
-
-            const safeChanId = msg.authorChannelId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-            if (!safeChanId || ytVotedIdsRef.current.has(safeChanId)) continue;
-            ytVotedIdsRef.current.add(safeChanId);
-
-            const effectiveTime = Number.isFinite(msgTime) && msgTime >= pollStartMs ? msgTime : Date.now();
-            const responseMs = Math.max(50, Math.min(300000, effectiveTime - pollStartMs));
-            const answerId = `q${currentQ}_yt_${safeChanId}`;
-            const answerRef = doc(db, 'sessions', sessionId, 'answers', answerId);
-            const existingAns = await getDoc(answerRef);
-            if (!existingAns.exists()) {
-              await setDoc(answerRef, {
-                userId: safeChanId,
-                displayName: (msg.author || 'YT Viewer').slice(0, 100),
-                questionNo: currentQ,
-                option: msg.parsedOption,
-                source: 'yt_chat',
-                responseMs,
-                submittedAt: serverTimestamp(),
-                createdAt: serverTimestamp(),
-              });
-            }
+        if (!resolved.chatId) {
+          setYtPollStatus(
+            resolved.broadcast === 'live'
+              ? 'Live Chat disabled/unavailable'
+              : resolved.broadcast === 'upcoming'
+                ? 'Scheduled (Auto-checking every 20s)'
+                : 'Video is not currently LIVE'
+          );
+          if (resolved.broadcast === 'upcoming') {
+            timeoutId = window.setTimeout(loop, 20000);
           }
+          return;
         }
-      } catch {
-        if (!cancelled) setYtPollStatus('Chat sync standby');
+        chatId = resolved.chatId;
       }
+
+      const pollStartMs =
+        getTimestampMs(sessionRef.current?.pollStartedAt) || sessionRef.current?.pollStartedAtMs || 0;
+      const outcome = await runSingleYtChatFetch({
+        chatId,
+        apiKey: cleanKey,
+        allowVoting: Boolean(sessionRef.current?.isPollActive),
+        qNo: sessionRef.current?.currentQuestionNo || currentQ,
+        pollStartMs,
+      });
+
+      if (cancelled || !outcome.ok) return;
+
+      const minFloorMs = sessionRef.current?.isPollActive ? ytPollIntervalSec * 1000 : 16000;
+      const nextDelayMs = Math.max(minFloorMs, outcome.pollingIntervalMillis || minFloorMs);
+      timeoutId = window.setTimeout(loop, nextDelayMs);
     };
 
-    const intervalMs = isPollOn ? ytPollIntervalSec * 1000 : 18000;
-    pollChat();
-    const interval = window.setInterval(pollChat, intervalMs);
+    void loop();
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      if (timeoutId) window.clearTimeout(timeoutId);
     };
   }, [
     session?.sessionStatus,
     session?.isPollActive,
     session?.videoId,
-    session?.pollStartedAtMs,
-    session?.pollStartedAt,
-    session?.deletedChatMessageIds,
     extractedVideoId,
     youtubeApiKey,
     ytApiPausedReason,
     ytPollIntervalSec,
     mirrorDuringPollOff,
-    ytHandleToUidMap,
     currentQ,
     sessionId,
   ]);
@@ -942,9 +1306,21 @@ export function AdminWorkspace({
         { merge: true }
       );
 
+      let extraNote = '';
+      if (sanitizeApiKey(youtubeApiKey)) {
+        const info = await resolveAndSaveVideoLiveChat(vid, youtubeApiKey);
+        if (!info.ok) {
+          extraNote = ` (YT API note: ${info.reason || 'could not check chat ID'})`;
+        } else if (info.chatId) {
+          extraNote = ' · YT Chat Connected!';
+        } else if (info.broadcast === 'upcoming') {
+          extraNote = ' · Scheduled (auto-checking every 20s for LIVE).';
+        }
+      }
+
       setLiveStatusFeedback(
-        youtubeApiKey.trim()
-          ? `SCHEDULED (${vid})! Waiting Room & Portal Chat are live. Auto-LIVE watcher checking every 20s.`
+        sanitizeApiKey(youtubeApiKey)
+          ? `SCHEDULED (${vid})! Waiting Room & Portal Chat are live.${extraNote}`
           : `SCHEDULED (${vid})! Waiting Room & Portal Chat are live. Click Start Live Class when stream begins.`
       );
     } catch (err) {
@@ -954,7 +1330,7 @@ export function AdminWorkspace({
     }
   };
 
-  // ONE-LINK START LIVE CLASS (Zero API key required!)
+  // ONE-LINK START LIVE CLASS (Zero API key required; auto-fetches activeLiveChatId when key exists)
   const handleStartLiveClass = async () => {
     const vid = extractVideoId(activeVideoInput);
     if (!vid) {
@@ -963,6 +1339,7 @@ export function AdminWorkspace({
     }
     setLiveActionLoading(true);
     setLiveStatusFeedback(null);
+    setYtApiPausedReason(null);
     try {
       const cleanTitle = sessionTitle.trim() || 'P.K. THE ENGLISH HUB — Live MCQ Class';
       const cleanDesc =
@@ -1001,8 +1378,22 @@ export function AdminWorkspace({
         { merge: true }
       );
 
+      let chatNote = '';
+      if (sanitizeApiKey(youtubeApiKey)) {
+        const info = await resolveAndSaveVideoLiveChat(vid, youtubeApiKey);
+        if (!info.ok) {
+          chatNote = ` · YT Chat check warning: ${info.reason}`;
+        } else if (info.chatId) {
+          chatNote = ' · YT Chat Connected!';
+        } else if (info.broadcast === 'live') {
+          chatNote = ' · Live Chat disabled/unavailable on this YouTube video.';
+        } else {
+          chatNote = ' · Video is not currently LIVE (no active chat).';
+        }
+      }
+
       setLiveStatusFeedback(
-        `LIVE CLASS ON (${vid})! Video, Live Chat & Pinned Notice are now live for all students.`
+        `LIVE CLASS ON (${vid})! Video, Live Chat & Pinned Notice are live for all students.${chatNote}`
       );
     } catch (err) {
       setLiveStatusFeedback(err instanceof Error ? err.message : 'Failed to start live class.');
@@ -1070,66 +1461,215 @@ export function AdminWorkspace({
     }
   };
 
-  // Optional Advanced Channel & API Sync (never required to go live)
+  // Direct Client-Side Save & Verify Advanced Settings (ZERO /api proxy calls — works on static Netlify!)
   const handleSyncChannel = async () => {
     setSyncLoading(true);
     setSyncFeedback(null);
+    setYtApiPausedReason(null);
+
+    const cleanKey = sanitizeApiKey(youtubeApiKey);
+    const sanitizedTarget = sanitizeChannelInput(channelInput);
+
     try {
-      if (youtubeApiKey.trim()) {
-        await setDoc(
-          doc(db, 'portal_config', 'admin_secrets'),
-          { youtubeApiKey: youtubeApiKey.trim(), updatedAt: serverTimestamp() },
-          { merge: true }
-        );
-      }
-
-      const resp = await fetch('/api/youtube/sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(youtubeApiKey.trim() ? { 'x-youtube-api-key': youtubeApiKey.trim() } : {}),
-        },
-        body: JSON.stringify({ channelInput, activeVideoInput }),
+      // Save locally first so settings persist even offline
+      saveLocalYtSettings({
+        youtubeApiKey: cleanKey,
+        channelInput: sanitizedTarget?.canonicalUrl || channelInput.trim(),
+        ytPollIntervalSec,
+        mirrorDuringPollOff,
       });
-      const result = (await resp.json()) as {
-        ok?: boolean;
-        syncMode?: 'api' | 'manual' | 'fallback';
-        reason?: string;
-        channel?: ChannelConfig;
-      };
 
-      if (!result.ok || !result.channel) {
-        setSyncFeedback(result.reason || 'Channel preferences saved.');
+      // Save Owner-only secrets & poll speed to Firestore
+      await setDoc(
+        doc(db, 'portal_config', 'admin_secrets'),
+        {
+          youtubeApiKey: cleanKey,
+          chatPollIntervalMs: ytPollIntervalSec * 1000,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      await updateDoc(doc(db, 'sessions', sessionId), {
+        ytChatPollIntervalSec: ytPollIntervalSec,
+        mirrorChatDuringPollOff: mirrorDuringPollOff,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+
+      if (!cleanKey) {
+        if (sanitizedTarget) {
+          await setDoc(
+            doc(db, 'portal_config', 'channel'),
+            {
+              channelTitle: channel.channelTitle || 'P.K. THE ENGLISH HUB',
+              channelHandle: sanitizedTarget.displayHandle,
+              channelUrl: sanitizedTarget.canonicalUrl,
+              activeVideoId: extractVideoId(activeVideoInput) || channel.activeVideoId || '',
+              activeSessionId: sessionId,
+              syncMode: 'manual',
+              liveVideos: [],
+              latestVideos: [],
+              shorts: [],
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+        setSyncFeedback({
+          tone: 'warn',
+          text: 'Saved channel handle & poll settings (no API key entered — YT Chat auto-fetch is OFF).',
+        });
         return;
       }
 
-      const ch = result.channel;
-      const channelDoc: ChannelConfig = {
-        channelId: ch.channelId || '',
-        channelTitle: ch.channelTitle || 'P.K. THE ENGLISH HUB',
-        channelHandle: ch.channelHandle || '@pktheenglishhub',
-        channelUrl: ch.channelUrl || channelInput,
-        avatarUrl: ch.avatarUrl || '',
-        subscriberCount: ch.subscriberCount || 'Live Quiz Community',
-        activeVideoId: ch.activeVideoId || extractVideoId(activeVideoInput),
-        activeSessionId: sessionId,
-        syncMode: result.syncMode || 'manual',
-        liveVideos: [],
-        latestVideos: [],
-        shorts: [],
-        updatedAt: serverTimestamp(),
-      };
+      // Directly verify API key + sanitized channel handle against Google YouTube Data API v3
+      const validation = await validateChannelDirect(channelInput, cleanKey);
+      setQuotaUsedToday(addTodayYtQuota(validation.quotaUnits));
 
-      await setDoc(doc(db, 'portal_config', 'channel'), channelDoc);
-      setSyncFeedback(
-        youtubeApiKey.trim()
-          ? `Saved YouTube API Key & channel settings (${ch.channelTitle}).`
-          : 'Saved channel URL/handle (using direct YouTube embed without API key).'
+      if (!validation.ok || !validation.channel) {
+        setSyncFeedback({
+          tone: 'error',
+          text: validation.reason || `Verification failed (HTTP ${validation.status}).`,
+        });
+        return;
+      }
+
+      const ch = validation.channel;
+      setChannelInput(ch.channelUrl);
+      saveLocalYtSettings({
+        youtubeApiKey: cleanKey,
+        channelInput: ch.channelUrl,
+        ytPollIntervalSec,
+        mirrorDuringPollOff,
+      });
+
+      await setDoc(
+        doc(db, 'portal_config', 'channel'),
+        {
+          channelId: ch.channelId,
+          channelTitle: ch.channelTitle,
+          channelHandle: ch.channelHandle,
+          channelUrl: ch.channelUrl,
+          avatarUrl: ch.avatarUrl,
+          subscriberCount: channel.subscriberCount || 'Free Live Quiz Portal',
+          activeVideoId: extractVideoId(activeVideoInput) || channel.activeVideoId || '',
+          activeSessionId: sessionId,
+          syncMode: 'api',
+          liveVideos: [],
+          latestVideos: [],
+          shorts: [],
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
       );
+
+      // Immediately inspect active video link for activeLiveChatId if present
+      const vid = extractVideoId(activeVideoInput) || session?.videoId || '';
+      let chatStatusSuffix = '';
+      if (vid) {
+        const vidInfo = await resolveAndSaveVideoLiveChat(vid, cleanKey);
+        if (!vidInfo.ok) {
+          chatStatusSuffix = ` Video check warning: ${vidInfo.reason}`;
+        } else if (vidInfo.chatId) {
+          chatStatusSuffix = ` · YT Chat Connected (${vidInfo.chatId.slice(0, 8)}...${vidInfo.chatId.slice(-4)})`;
+        } else if (vidInfo.broadcast === 'upcoming') {
+          chatStatusSuffix = ' · Video is Scheduled (auto-checking every 20s for LIVE).';
+        } else if (vidInfo.broadcast === 'live') {
+          chatStatusSuffix = ' · Live Chat disabled/unavailable on this video.';
+        } else {
+          chatStatusSuffix = ' · Video is not currently LIVE (no active chat).';
+        }
+      }
+
+      setSyncFeedback({
+        tone: 'ok',
+        text: `Verified & saved! Channel: ${ch.channelTitle} (${ch.channelHandle})${chatStatusSuffix}`,
+      });
     } catch (err) {
-      setSyncFeedback(err instanceof Error ? err.message : 'Sync failed');
+      setSyncFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to save or verify YouTube API settings.',
+      });
     } finally {
       setSyncLoading(false);
+    }
+  };
+
+  // One-Click Diagnostics: Manually run videos.list -> liveChat/messages.list immediately
+  const handleFetchCommentsNow = async () => {
+    const cleanKey = sanitizeApiKey(youtubeApiKey);
+    const vid = extractVideoId(activeVideoInput) || session?.videoId || '';
+    if (!cleanKey) {
+      setManualFetchFeedback({
+        tone: 'error',
+        text: 'Missing API Key. Paste your YouTube Data API v3 key above and click Save Advanced Settings first.',
+      });
+      return;
+    }
+    if (!vid) {
+      setManualFetchFeedback({
+        tone: 'error',
+        text: 'Missing YouTube Video ID. Paste a YouTube Live URL or 11-character ID at the top first.',
+      });
+      return;
+    }
+
+    setManualFetchLoading(true);
+    setManualFetchFeedback(null);
+    setYtApiPausedReason(null);
+
+    try {
+      const vidInfo = await resolveAndSaveVideoLiveChat(vid, cleanKey);
+      if (!vidInfo.ok) {
+        setManualFetchFeedback({
+          tone: 'error',
+          text: `videos.list failed — ${vidInfo.reason}`,
+        });
+        return;
+      }
+
+      if (!vidInfo.chatId) {
+        setManualFetchFeedback({
+          tone: 'warn',
+          text:
+            vidInfo.broadcast === 'upcoming'
+              ? 'Scheduled (Auto-checking every 20s for LIVE) — No activeLiveChatId yet.'
+              : vidInfo.broadcast === 'live'
+                ? 'Live Chat disabled/unavailable on this YouTube video.'
+                : 'Video is not currently LIVE (no active chat).',
+        });
+        return;
+      }
+
+      const pollStartMs = getTimestampMs(session?.pollStartedAt) || session?.pollStartedAtMs || 0;
+      const chatRes = await runSingleYtChatFetch({
+        chatId: vidInfo.chatId,
+        apiKey: cleanKey,
+        allowVoting: Boolean(session?.isPollActive),
+        qNo: currentQ,
+        pollStartMs,
+        isManual: true,
+      });
+
+      if (!chatRes.ok) {
+        setManualFetchFeedback({
+          tone: 'error',
+          text: `liveChat/messages.list failed — ${chatRes.reason}`,
+        });
+        return;
+      }
+
+      setManualFetchFeedback({
+        tone: 'ok',
+        text: `Fetched ${chatRes.newComments} new real YT comment(s) · Total loaded: ${ytChatCacheRef.current.length} · Votes counted this fetch: ${chatRes.newVotes}.`,
+      });
+    } catch (err) {
+      setManualFetchFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Manual fetch failed.',
+      });
+    } finally {
+      setManualFetchLoading(false);
     }
   };
 
@@ -1181,6 +1721,7 @@ export function AdminWorkspace({
     });
 
     await scoreYtVotersForQuestion(chosenCorrect, currentQ, currentAnswers);
+    scheduleGraceFetchForClosedPoll(currentQ, startedAt, chosenCorrect);
   };
 
   const handleOneTapRePoll = async () => {
@@ -1203,6 +1744,22 @@ export function AdminWorkspace({
       revealedCorrectOption: '',
       pollStartedAt: serverTimestamp(),
       pollStartedAtMs: Date.now(),
+      counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
+      fastestResponders: [],
+    });
+  };
+
+  const handlePrevQuestion = () => {
+    if (currentQ <= 1) return;
+    setQuestionPrompt('');
+    handleUpdateSessionField({
+      isPollActive: false,
+      currentQuestionNo: currentQ - 1,
+      pollStartedAtMs: 0,
+      showResult: false,
+      revealedCorrectOption: '',
+      questionPrompt: '',
+      explanationPopup: '',
       counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
       fastestResponders: [],
     });
@@ -1429,6 +1986,11 @@ export function AdminWorkspace({
 
   // Smartboard Slides -> Answer Key sync (never changes currentQuestionNo)
   const persistAnswerKey = (entries: AnswerKeyEntry[]) => {
+    try {
+      localStorage.setItem(`pk_answer_key_${sessionId}`, JSON.stringify(entries));
+    } catch {
+      // ignore
+    }
     setDoc(doc(db, 'sessions', sessionId, 'answer_key', 'sheet'), {
       entries,
       updatedAt: serverTimestamp(),
@@ -1975,15 +2537,38 @@ export function AdminWorkspace({
                 <ChevronDown className="w-4 h-4 text-slate-400" />
               </summary>
               <div className="pt-3 mt-3 border-t border-slate-200 dark:border-[#253553] space-y-3">
-                {/* Quota Meter + Poll Interval Controls */}
+                {/* Live Chat Connection Status Badge */}
+                <div
+                  className={`rounded-xl px-3 py-2.5 border text-xs font-extrabold flex flex-wrap items-center justify-between gap-2 ${
+                    activeLiveChatId
+                      ? 'bg-[#10B981]/15 border-[#10B981] text-emerald-700 dark:text-[#10B981]'
+                      : liveBroadcastContent === 'upcoming'
+                        ? 'bg-[#F5B942]/15 border-[#F5B942] text-amber-800 dark:text-[#F5B942]'
+                        : liveBroadcastContent === 'live'
+                          ? 'bg-[#EF4444]/15 border-[#EF4444] text-rose-700 dark:text-[#F43F5E]'
+                          : 'bg-white dark:bg-[#131D31] border-slate-200 dark:border-[#253553] text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <span>
+                    {activeLiveChatId
+                      ? `YT Chat Connected (${activeLiveChatId.slice(0, 8)}…${activeLiveChatId.slice(-5)})`
+                      : liveBroadcastContent === 'upcoming'
+                        ? 'Scheduled (Auto-checking every 20s for LIVE)'
+                        : liveBroadcastContent === 'live'
+                          ? 'Live Chat disabled/unavailable on this YouTube video'
+                          : liveBroadcastContent === 'none'
+                            ? 'Video is not currently LIVE (no active chat)'
+                            : 'YT Chat Status: Not checked yet'}
+                  </span>
+                  <span className="text-[11px] font-bold opacity-85">{ytPollStatus}</span>
+                </div>
+
+                {/* Telemetry + Quota Meter + Poll Interval Controls */}
                 <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-xl p-3 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-extrabold inline-flex items-center gap-1.5 text-amber-600 dark:text-[#F5B942]">
-                      <Gauge className="w-4 h-4" />
-                      Quota Used Today: ~{quotaUsedToday.toLocaleString()} / 10,000 units
-                    </span>
-                    <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                      Status: {ytPollStatus}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold tabular-nums">
+                    <span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-[#F5B942] font-extrabold">
+                      <Gauge className="w-4 h-4 shrink-0" />
+                      Last Sync: {lastSyncTimeLabel} • YT Comments Loaded: {ytCommentsLoadedCount} • YT Votes Counted: {ytVotesCountedForCurrentQ} (Total: {ytVotesCountedTotal}) • Quota Used Today: ~{quotaUsedToday.toLocaleString()} / 10,000 units
                     </span>
                   </div>
                   <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-[#0B1220] overflow-hidden">
@@ -2010,6 +2595,12 @@ export function AdminWorkspace({
                           type="button"
                           onClick={() => {
                             setYtPollIntervalSec(sec);
+                            saveLocalYtSettings({
+                              youtubeApiKey: sanitizeApiKey(youtubeApiKey),
+                              channelInput,
+                              ytPollIntervalSec: sec,
+                              mirrorDuringPollOff,
+                            });
                             void handleUpdateSessionField({ ytChatPollIntervalSec: sec });
                           }}
                           className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
@@ -2028,6 +2619,12 @@ export function AdminWorkspace({
                       onClick={() => {
                         const next = !mirrorDuringPollOff;
                         setMirrorDuringPollOff(next);
+                        saveLocalYtSettings({
+                          youtubeApiKey: sanitizeApiKey(youtubeApiKey),
+                          channelInput,
+                          ytPollIntervalSec,
+                          mirrorDuringPollOff: next,
+                        });
                         void handleUpdateSessionField({ mirrorChatDuringPollOff: next });
                       }}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border cursor-pointer ${
@@ -2036,33 +2633,34 @@ export function AdminWorkspace({
                           : 'bg-slate-100 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553] text-slate-500'
                       }`}
                     >
-                      Mirror YT Chat during Poll OFF: {mirrorDuringPollOff ? 'ON (18s)' : 'OFF (Quota Saver)'}
+                      Mirror YT Chat during Poll OFF: {mirrorDuringPollOff ? 'ON (16s)' : 'OFF (Quota Saver)'}
                     </button>
                   </div>
                 </div>
 
                 <div className="space-y-1">
                   <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
-                    YouTube Channel URL / Handle
+                    YouTube Channel URL / Handle (or UC... Channel ID)
                   </label>
                   <input
                     type="text"
                     value={channelInput}
                     onChange={(e) => setChannelInput(e.target.value)}
+                    placeholder="https://www.youtube.com/@pktheenglishhub or @handle or UC..."
                     className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs"
                   />
                 </div>
 
                 <div className="space-y-1">
                   <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
-                    Optional YouTube Data API v3 Key
+                    YouTube Data API v3 Key (Direct HTTPS — No OAuth Required)
                   </label>
                   <div className="relative">
                     <input
                       type={showApiKey ? 'text' : 'password'}
                       value={youtubeApiKey}
                       onChange={(e) => setYoutubeApiKey(e.target.value)}
-                      placeholder="AIzaSy... (optional)"
+                      placeholder="AIzaSy... (paste key here)"
                       className="w-full pl-3 pr-10 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs font-mono"
                     />
                     <button
@@ -2081,17 +2679,58 @@ export function AdminWorkspace({
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={syncLoading}
-                  onClick={handleSyncChannel}
-                  className="px-4 py-2 rounded-xl bg-[#F5B942] text-[#0B1220] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  {syncLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                  Save Advanced Settings
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncLoading}
+                    onClick={handleSyncChannel}
+                    className="px-4 py-2 rounded-xl bg-[#F5B942] hover:bg-[#e5aa35] text-[#0B1220] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {syncLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    Save Advanced Settings
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={manualFetchLoading}
+                    onClick={handleFetchCommentsNow}
+                    className="px-4 py-2 rounded-xl bg-[#EF4444] hover:bg-red-600 text-white font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {manualFetchLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="w-3.5 h-3.5" />
+                    )}
+                    Fetch Comments Now
+                  </button>
+                </div>
+
                 {syncFeedback && (
-                  <p className="text-xs font-bold text-[#10B981]">{syncFeedback}</p>
+                  <p
+                    className={`text-xs font-bold rounded-xl px-3 py-2 border break-words ${
+                      syncFeedback.tone === 'ok'
+                        ? 'text-emerald-700 dark:text-[#10B981] bg-[#10B981]/10 border-[#10B981]'
+                        : syncFeedback.tone === 'error'
+                          ? 'text-rose-700 dark:text-[#F43F5E] bg-[#EF4444]/10 border-[#EF4444]'
+                          : 'text-amber-800 dark:text-[#F5B942] bg-[#F5B942]/10 border-[#F5B942]'
+                    }`}
+                  >
+                    {syncFeedback.text}
+                  </p>
+                )}
+
+                {manualFetchFeedback && (
+                  <p
+                    className={`text-xs font-bold rounded-xl px-3 py-2 border break-words ${
+                      manualFetchFeedback.tone === 'ok'
+                        ? 'text-emerald-700 dark:text-[#10B981] bg-[#10B981]/10 border-[#10B981]'
+                        : manualFetchFeedback.tone === 'error'
+                          ? 'text-rose-700 dark:text-[#F43F5E] bg-[#EF4444]/10 border-[#EF4444]'
+                          : 'text-amber-800 dark:text-[#F5B942] bg-[#F5B942]/10 border-[#F5B942]'
+                    }`}
+                  >
+                    {manualFetchFeedback.text}
+                  </p>
                 )}
               </div>
             </details>
@@ -2219,8 +2858,18 @@ export function AdminWorkspace({
             session,
             currentQuestionNo: currentQ,
             remainingSecCeil,
+            activeKeyOption: (activeKeyEntry?.correctOption ||
+              (['A', 'B', 'C', 'D'].includes(manualCorrectText.toUpperCase())
+                ? (manualCorrectText.toUpperCase() as PollOption)
+                : 'A')),
+            answerKeyEntries,
+            leaderboard,
+            classHistory,
+            ytChatMessages: syncedYtMessages.length > 0 ? syncedYtMessages : ytChatCacheRef.current,
+            portalMessages: portalChatMessages,
             onStartPoll: handleStartPoll,
             onStopPoll: handleStopPoll,
+            onPrevQuestion: handlePrevQuestion,
             onNextQuestion: handleNextQuestion,
             onResetPoll: handleResetCurrentPoll,
             onChangeTimer: (sec) => {
@@ -2231,128 +2880,116 @@ export function AdminWorkspace({
               setCustomPoints(String(pts));
               handleUpdateSessionField({ pointsPerQuestion: pts });
             },
+            onChangeAnswerKey: (opt) => {
+              setManualCorrectText(opt);
+              if (activeKeyEntry) {
+                const updated = answerKeyEntries.map((e) =>
+                  e.questionNo === currentQ ? { ...e, correctOption: opt } : e
+                );
+                setAnswerKeyEntries(updated);
+                persistAnswerKey(updated);
+              }
+            },
+            onSaveAnswerKeyEntries: (entries) => {
+              setAnswerKeyEntries(entries);
+              persistAnswerKey(entries);
+            },
+            onTogglePortalChatVotePickup: (enabled) => {
+              handleUpdateSessionField({ portalChatVotePickup: enabled });
+            },
+            onSendPortalMessage: async (text) => {
+              if (!user) return;
+              await addDoc(collection(db, 'sessions', sessionId, 'portal_chat'), {
+                userId: user.uid,
+                displayName: (user.displayName || 'P.K. Sir').slice(0, 100),
+                photoURL: (user.photoURL || '').slice(0, 500),
+                role: 'owner',
+                source: 'portal',
+                text: text.slice(0, 500),
+                createdAt: serverTimestamp(),
+              });
+            },
+            onDeletePortalMessage: (id) => {
+              void deleteDoc(doc(db, 'sessions', sessionId, 'portal_chat', id));
+            },
+            onDeleteYtMessage: (id) => {
+              void updateDoc(doc(db, 'sessions', sessionId), {
+                deletedChatMessageIds: arrayUnion(id),
+                updatedAt: serverTimestamp(),
+              });
+            },
+            onMuteUser: (uid, name) => {
+              void updateDoc(doc(db, 'sessions', sessionId), {
+                mutedUsers: arrayUnion(uid, name),
+                updatedAt: serverTimestamp(),
+              });
+            },
+            onBlockUser: (uid, name, source) => {
+              void updateDoc(doc(db, 'sessions', sessionId), {
+                mutedUsers: arrayUnion(uid, name),
+                updatedAt: serverTimestamp(),
+              });
+              if (source === 'portal' && uid) {
+                void updateDoc(doc(db, 'users', uid), {
+                  status: 'blocked',
+                  blockedReason: 'Blocked from Smartboard Live Chat by P.K. Sir.',
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+            },
             onTriggerCelebration: handleRevealPodium,
+            onResetLiveSession: handleResetFullSession,
+            onStartFreshNewClass: async () => {
+              await handleSaveClassHistory();
+              await handleResetFullSession();
+            },
+            onClearAllTimeHistory: async () => {
+              const snap = await getDocs(query(collection(db, 'class_history'), limit(500)));
+              const batch = writeBatch(db);
+              snap.docs.forEach((d) => batch.delete(d.ref));
+              await batch.commit();
+              onSyncLocalHistory?.([]);
+            },
+            onResumeHistory: (rec) => {
+              handleUpdateSessionField({
+                title: rec.title,
+                videoId: rec.videoId || session?.videoId || '',
+                currentQuestionNo: Math.max(1, rec.totalQuestions || 1),
+                isPollActive: false,
+                sessionStatus: 'live',
+              });
+            },
+            onDeleteHistory: async (id) => {
+              await deleteDoc(doc(db, 'class_history', id));
+              onSyncLocalHistory?.(classHistory.filter((c) => c.id !== id));
+            },
+            onSyncNow: () => {
+              void handleUpdateSessionField({ updatedAt: serverTimestamp() });
+            },
           }}
           onExitFullscreen={() => setActiveTab('controls')}
         />
       )}
 
-      {/* TAB 3: QUESTION BANK & ANSWER KEY MANAGER */}
+      {/* TAB 3: QUESTION BANK & VISUAL ANSWER KEY MANAGER (SYNCED WITH SMARTBOARD PDF) */}
       {activeTab === 'answer_key' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Left: Slide Answer Key & Skip Manager */}
-          <div className="lg:col-span-7 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
-            <div>
-              <h2 className="text-sm font-extrabold">Slide Answer Key & Skip Non-Question Pages</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Mark Intro/Explanation slides as Skipped. Remaining slides auto-renumber cleanly as Q.1, Q.2, Q.3...
-              </p>
-            </div>
-
-            <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
-              {answerKeyEntries.map((entry) => {
-                const slideObj = slides.find((s) => s.pageNumber === entry.pageNumber);
-                return (
-                  <div
-                    key={entry.pageNumber}
-                    className={`border rounded-xl p-3 space-y-2 ${
-                      entry.isSkipped
-                        ? 'bg-slate-50 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553] opacity-65'
-                        : 'bg-slate-50 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        {slideObj?.imageDataUrl ? (
-                          <img
-                            src={slideObj.imageDataUrl}
-                            alt={`Page ${entry.pageNumber}`}
-                            className="w-12 h-9 rounded-lg object-cover border border-[#253553] shrink-0"
-                          />
-                        ) : (
-                          <div className="w-12 h-9 rounded-lg bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] flex items-center justify-center text-[10px] font-bold shrink-0">
-                            P.{entry.pageNumber}
-                          </div>
-                        )}
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-extrabold">Page {entry.pageNumber}</span>
-                            {entry.isSkipped ? (
-                              <span className="text-[10px] font-bold text-[#F43F5E]">Skipped</span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded bg-[#F5B942] text-[#0B1220] text-[10px] font-extrabold tabular-nums">
-                                Q.{entry.questionNo}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-slate-400 truncate">{entry.title}</p>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const updated = recalculateQuestionNumbers(
-                            answerKeyEntries.map((e) =>
-                              e.pageNumber === entry.pageNumber ? { ...e, isSkipped: !e.isSkipped } : e
-                            )
-                          );
-                          setAnswerKeyEntries(updated);
-                          persistAnswerKey(updated);
-                        }}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer ${
-                          entry.isSkipped
-                            ? 'bg-[#10B981] text-[#0B1220]'
-                            : 'bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-[#F43F5E]'
-                        }`}
-                      >
-                        {entry.isSkipped ? (
-                          <>
-                            <Undo2 className="w-3 h-3" />
-                            Restore
-                          </>
-                        ) : (
-                          <>
-                            <Trash2 className="w-3 h-3" />
-                            Skip Page
-                          </>
-                        )}
-                      </button>
-                    </div>
-
-                    {!entry.isSkipped && (
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {OPTIONS.map((opt) => (
-                          <button
-                            key={opt}
-                            type="button"
-                            onClick={() => {
-                              const updated = answerKeyEntries.map((e) =>
-                                e.pageNumber === entry.pageNumber ? { ...e, correctOption: opt } : e
-                              );
-                              setAnswerKeyEntries(updated);
-                              persistAnswerKey(updated);
-                            }}
-                            className={`py-1.5 rounded-lg text-xs font-extrabold flex items-center justify-center gap-1 cursor-pointer ${
-                              entry.correctOption === opt
-                                ? 'bg-[#10B981] text-[#0B1220]'
-                                : 'bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553]'
-                            }`}
-                          >
-                            {entry.correctOption === opt && <CheckCircle2 className="w-3 h-3" />}
-                            {opt}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+          <div className="lg:col-span-8">
+            <VisualAnswerKeyPanel
+              slides={slides}
+              answerKeyEntries={answerKeyEntries}
+              onChangeAnswerKeyEntries={(entries) => setAnswerKeyEntries(entries)}
+              onSaveAnswerKey={(entries) => persistAnswerKey(entries)}
+              onImportSharedPdfSlides={(newSlides) => {
+                handleUpdateSlides(newSlides);
+                setCurrentSlidePage(1);
+                handleUpdateSessionField({ currentSlidePage: 1 });
+              }}
+            />
           </div>
 
           {/* Right: Question Bank CSV / JSON Importer & One-Tap Launch */}
-          <div className="lg:col-span-5 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+          <div className="lg:col-span-4 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-extrabold">Question Bank (CSV / JSON)</h2>
               <label className="px-3 py-1.5 rounded-xl bg-[#F5B942] text-[#0B1220] text-xs font-extrabold flex items-center gap-1.5 cursor-pointer">

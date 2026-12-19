@@ -79,6 +79,8 @@ export interface QuizSession {
   videoDescription?: string;
   scheduleText?: string;
   sessionStatus?: ClassSessionStatus;
+  activeLiveChatId?: string;
+  liveBroadcastContent?: 'live' | 'upcoming' | 'none';
   liveStartedAtMs?: number;
   isPollActive: boolean;
   currentQuestionNo: number;
@@ -94,6 +96,7 @@ export interface QuizSession {
   streakMultiplier?: boolean;
   ytChatPollIntervalSec?: 6 | 10 | 15;
   mirrorChatDuringPollOff?: boolean;
+  portalChatVotePickup?: boolean;
   deletedChatMessageIds?: string[];
   pinnedAnnouncement?: string;
   explanationPopup?: string;
@@ -239,14 +242,23 @@ export type SmartboardTool =
   | 'hand'
   | 'pen'
   | 'calligraphy'
+  | 'glow'
+  | 'marker'
+  | 'magic'
   | 'highlighter'
   | 'laser'
   | 'line'
+  | 'dotted_line'
   | 'arrow'
   | 'double_arrow'
   | 'rect'
+  | 'rounded_card'
   | 'circle'
   | 'triangle'
+  | 'checkmark'
+  | 'cross'
+  | 'star'
+  | 'curly_brace'
   | 'text'
   | 'sticky'
   | 'pixel_eraser'
@@ -261,12 +273,53 @@ export type BoardBackground =
   | 'grid'
   | 'dots';
 
+export type BoardThemeId =
+  | 'pure_white'
+  | 'soft_ivory'
+  | 'royal_navy'
+  | 'chalk_green'
+  | 'obsidian'
+  | 'chalk_teal'
+  | 'midnight_royal'
+  | 'cosmic_indigo'
+  | 'emerald_studio'
+  | 'sunset_slate'
+  | 'neon_blueprint'
+  | 'soft_mint'
+  | 'custom';
+
+export type BoardPattern =
+  | 'blank'
+  | 'ruled'
+  | 'four_line'
+  | 'square_grid'
+  | 'fine_graph'
+  | 'dots'
+  | 'split_divider';
+
+export interface PdfTransform {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  locked: boolean;
+  aspectLocked: boolean;
+  visible: boolean;
+}
+
+export interface BoardCamera {
+  camX: number;
+  camY: number;
+  zoom: number;
+}
+
 export interface DrawStroke {
   id: string;
   kind: 'freehand' | 'shape';
   tool: SmartboardTool;
   color: string;
   size: number;
+  opacity?: number;
   points: Array<{ x: number; y: number }>;
 }
 
@@ -276,18 +329,51 @@ export interface BoardTextItem {
   x: number;
   y: number;
   width: number;
+  height?: number;
   text: string;
   color: string;
+  bgColor?: string;
   fontSize: number;
+}
+
+export interface FavoritePenPreset {
+  id: string;
+  label: string;
+  tool: 'pen' | 'calligraphy' | 'highlighter';
+  color: string;
+  size: number;
+}
+
+export interface OverlayRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  locked: boolean;
+  collapsed?: boolean;
 }
 
 export interface SmartboardSlide {
   pageNumber: number;
   title: string;
+  /** Legacy or uploaded standalone image data URL (never used to compress full PDF pages into localStorage) */
   imageDataUrl?: string;
+  /** Lightweight low-res thumbnail (scale 0.35, JPEG 0.7) strictly for slide navigation drawer & list */
+  thumbDataUrl?: string;
+  /** 1-based page index inside the shared IndexedDB PDF document */
+  pdfPageIndex?: number;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  pdfTransform?: PdfTransform;
+  camera?: BoardCamera;
   width?: number;
   height?: number;
   background?: BoardBackground;
+  bgTheme?: BoardThemeId;
+  bgPattern?: BoardPattern;
+  customBgColor?: string;
+  customBgImageUrl?: string;
   strokes: DrawStroke[];
   items: BoardTextItem[];
 }
+

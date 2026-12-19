@@ -262,7 +262,7 @@ function PortalShell() {
           onCloseMobile={() => setMobileMenuOpen(false)}
         />
 
-        <main className="flex-1 min-w-0 p-4 sm:p-6">
+        <main className="flex-1 min-w-0 p-4 sm:p-6 pb-32 lg:pb-6">
           {selectedRecordedClass ? (
             <RecordedClassViewer
               record={selectedRecordedClass}

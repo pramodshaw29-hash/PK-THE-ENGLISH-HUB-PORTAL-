@@ -53,6 +53,7 @@ import {
   generateRankCardPng,
   getTimestampMs,
   normalizeHandle,
+  parseAnswerOption,
 } from '../lib/utils';
 import type {
   AnswerValue,
@@ -94,6 +95,7 @@ export function LiveQuizRoom({
   const { user, isAdmin, isPreviewMode, myYtHandle, updateYtHandle } = useAuth();
   const [activeTab, setActiveTab] = useState<RoomTab>('poll');
   const [chatSubTab, setChatSubTab] = useState<ChatSubTab>('portal');
+  const [ytViewMode, setYtViewMode] = useState<'feed' | 'embed'>('feed');
   const [lbFilter, setLbFilter] = useState<LeaderboardFilterTab>('all');
 
   // Portal Chat + YouTube Mirror Feed State
@@ -481,6 +483,43 @@ export function LiveQuizRoom({
         text: clean.slice(0, 500),
         createdAt: serverTimestamp(),
       });
+
+      // Instant Portal Chat A/B/C/D Vote Pickup (Default: ON, deduped with Portal Poll buttons)
+      const pickupOn = session?.portalChatVotePickup !== false;
+      const parsedOpt = parseAnswerOption(clean);
+      if (
+        !isAdmin &&
+        pickupOn &&
+        parsedOpt &&
+        session?.isPollActive &&
+        !isTimeUp &&
+        !myAnswer &&
+        !linkedYtVote
+      ) {
+        const answerId = `q${session.currentQuestionNo}_web_${user.uid}`;
+        const ansRef = doc(db, 'sessions', sessionId, 'answers', answerId);
+        const existingSnap = await getDoc(ansRef).catch(() => null);
+        if (!existingSnap || !existingSnap.exists()) {
+          const optimisticMs = Math.max(
+            50,
+            Math.min(300000, Date.now() - (pollStartServerMs || Date.now()))
+          );
+          const payload: PollAnswer = {
+            userId: user.uid,
+            displayName: (user.displayName || user.email?.split('@')[0] || 'Student').slice(0, 100),
+            questionNo: session.currentQuestionNo,
+            option: parsedOpt,
+            source: 'portal',
+            responseMs: optimisticMs,
+            submittedAt: serverTimestamp(),
+            createdAt: serverTimestamp(),
+          };
+          await setDoc(ansRef, payload).catch(() => {});
+          setMyAnswer({ ...payload, createdAt: new Date().toISOString() });
+          setActionToast(`Vote "${parsedOpt}" locked from Portal Chat for Q.${session.currentQuestionNo}!`);
+        }
+      }
+
       setChatInput('');
       cooldownUntilRef.current = Date.now() + 3000;
       setCooldownSec(3);
@@ -723,6 +762,20 @@ export function LiveQuizRoom({
         </div>
 
         <div className="flex items-center gap-2 text-xs font-extrabold tabular-nums">
+          {!isRecordedMode && (
+            <button
+              type="button"
+              onClick={() => setActiveTab((t) => (t === 'chat' ? 'poll' : 'chat'))}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'chat'
+                  ? 'bg-[#38BDF8] border-[#38BDF8] text-[#0B1220]'
+                  : 'bg-[#0B1220] border-[#38BDF8] text-[#38BDF8]'
+              }`}
+            >
+              <MessageSquareText className="w-3.5 h-3.5" />
+              Chat
+            </button>
+          )}
           <span className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-amber-600 dark:text-[#F5B942]">
             {myEntry?.totalPoints ?? 0} PTS
           </span>
@@ -876,7 +929,7 @@ export function LiveQuizRoom({
                       : 'text-slate-700 dark:text-slate-300'
                   }`}
                 >
-                  YouTube Chat
+                  YT Chat {ytChatMessages.length > 0 ? `(${ytChatMessages.length})` : ''}
                 </button>
                 <button
                   type="button"
@@ -929,9 +982,18 @@ export function LiveQuizRoom({
                                 : 'bg-white dark:bg-[#131D31] border-slate-200 dark:border-[#253553]'
                             }`}
                           >
-                            <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] flex items-center justify-center text-[11px] font-extrabold text-[#F5B942] shrink-0">
-                              {msg.displayName.slice(0, 1).toUpperCase()}
-                            </div>
+                            {msg.photoURL ? (
+                              <img
+                                src={msg.photoURL}
+                                alt={msg.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-7 h-7 rounded-lg object-cover border border-slate-200 dark:border-[#253553] shrink-0"
+                              />
+                            ) : (
+                              <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] flex items-center justify-center text-[11px] font-extrabold text-[#F5B942] shrink-0">
+                                {msg.displayName.slice(0, 1).toUpperCase()}
+                              </div>
+                            )}
 
                             <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -1041,34 +1103,174 @@ export function LiveQuizRoom({
                 </div>
               )}
 
-              {/* SUB-VIEW 2: YOUTUBE CHAT (DESKTOP IFRAME + MOBILE APP FALLBACK) */}
+              {/* SUB-VIEW 2: YT CHAT (REAL API-SYNCED COMMENTS + OPTIONAL DESKTOP IFRAME) */}
               {chatSubTab === 'youtube' && (
-                <div className="space-y-3">
-                  <div className="bg-amber-50 dark:bg-[#0B1220] border border-amber-300 dark:border-[#253553] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 flex-1">
-                      Mobile browsers restrict embedded YouTube chat—use <strong>Portal Chat</strong> to type here or open the YouTube App.
-                    </p>
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex bg-slate-100 dark:bg-[#0B1220] p-1 rounded-xl border border-slate-200 dark:border-[#253553] gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setYtViewMode('feed')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                          ytViewMode === 'feed'
+                            ? 'bg-[#EF4444] text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Live Feed ({ytChatMessages.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setYtViewMode('embed')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                          ytViewMode === 'embed'
+                            ? 'bg-[#F5B942] text-[#0B1220]'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Official Embed
+                      </button>
+                    </div>
+
                     {activeVideoId && (
                       <a
                         href={`https://www.youtube.com/live_chat?v=${encodeURIComponent(activeVideoId)}`}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-3 py-2 rounded-xl bg-[#EF4444] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0"
+                        className="px-2.5 py-1.5 rounded-xl bg-[#EF4444] text-white text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0"
                       >
-                        Open Chat in YouTube App
-                        <ExternalLink className="w-3.5 h-3.5" />
+                        Open in YT App
+                        <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
                   </div>
 
-                  {activeVideoId ? (
-                    <div className="w-full h-[380px] rounded-xl overflow-hidden border border-slate-200 dark:border-[#253553] bg-[#0B1220]">
-                      <iframe
-                        src={ytLiveChatEmbedUrl}
-                        title="YouTube Live Chat"
-                        className="w-full h-full border-0 block"
-                        referrerPolicy="strict-origin-when-cross-origin"
-                      />
+                  {ytViewMode === 'feed' ? (
+                    <div className="h-[360px] overflow-y-auto space-y-2 pr-1 bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-2.5">
+                      {ytChatMessages.filter((m) => !deletedIds.includes(m.id)).length === 0 ? (
+                        <div className="h-full flex flex-col items-center justify-center text-center px-4 space-y-2">
+                          <Tv className="w-7 h-7 text-[#EF4444]" />
+                          <p className="text-xs font-extrabold text-slate-800 dark:text-white">
+                            Waiting for Live YouTube Comments
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {session?.activeLiveChatId
+                              ? 'Connected to YouTube Live Chat. Real comments will appear here as viewers post.'
+                              : 'Once P.K. Sir connects the live YouTube stream with an active chat ID, real comments sync here automatically.'}
+                          </p>
+                        </div>
+                      ) : (
+                        ytChatMessages
+                          .filter(
+                            (m) =>
+                              !deletedIds.includes(m.id) &&
+                              !mutedUsers.includes(m.authorChannelId) &&
+                              !mutedUsers.includes(m.author)
+                          )
+                          .slice(-50)
+                          .map((msg) => {
+                            const timeLabel = msg.publishedAt
+                              ? new Date(msg.publishedAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit',
+                                })
+                              : '';
+                            const unifiedItem: UnifiedChatItem = {
+                              id: msg.id,
+                              userId: msg.authorChannelId || msg.author,
+                              authorChannelId: msg.authorChannelId,
+                              displayName: msg.author,
+                              photoURL: msg.avatarUrl,
+                              role: 'student',
+                              source: 'yt_chat',
+                              text: msg.text,
+                              parsedOption: msg.parsedOption,
+                              timestampMs: Date.parse(msg.publishedAt) || Date.now(),
+                            };
+
+                            return (
+                              <div
+                                key={msg.id}
+                                className="rounded-xl px-3 py-2 border bg-white dark:bg-[#131D31] border-slate-200 dark:border-[#253553] flex items-start gap-2"
+                              >
+                                {msg.avatarUrl ? (
+                                  <img
+                                    src={msg.avatarUrl}
+                                    alt={msg.author}
+                                    referrerPolicy="no-referrer"
+                                    className="w-7 h-7 rounded-full object-cover border border-[#EF4444]/40 shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-7 h-7 rounded-full bg-[#EF4444]/15 text-[#EF4444] flex items-center justify-center text-[11px] font-extrabold shrink-0">
+                                    {msg.author.slice(0, 1).toUpperCase()}
+                                  </div>
+                                )}
+
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-[11px] font-extrabold text-slate-900 dark:text-white truncate">
+                                        {msg.author}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-[#EF4444] text-white text-[9px] font-extrabold shrink-0">
+                                        YT
+                                      </span>
+                                      {msg.parsedOption && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#10B981] text-[#0B1220] text-[9px] font-extrabold shrink-0">
+                                          Vote {msg.parsedOption}
+                                        </span>
+                                      )}
+                                      {timeLabel && (
+                                        <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                                          {timeLabel}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {isAdmin && (
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteChatMessage(unifiedItem)}
+                                          title="Delete Message"
+                                          className="p-1 rounded bg-slate-100 dark:bg-[#0B1220] text-slate-400 hover:text-[#F43F5E] cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleMuteChatUser(unifiedItem)}
+                                          title="Mute User"
+                                          className="p-1 rounded bg-slate-100 dark:bg-[#0B1220] text-slate-400 hover:text-amber-500 cursor-pointer"
+                                        >
+                                          <VolumeX className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-slate-700 dark:text-slate-200 break-words leading-snug">
+                                    {filterProfanity(msg.text, blockedWords)}
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })
+                      )}
+                    </div>
+                  ) : activeVideoId ? (
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Note: Mobile browsers often restrict YouTube iframe embeds. Switch back to <strong>Live Feed</strong> or tap <strong>Open in YT App</strong> to comment.
+                      </p>
+                      <div className="w-full h-[340px] rounded-xl overflow-hidden border border-slate-200 dark:border-[#253553] bg-[#0B1220]">
+                        <iframe
+                          src={ytLiveChatEmbedUrl}
+                          title="YouTube Live Chat"
+                          className="w-full h-full border-0 block"
+                          referrerPolicy="strict-origin-when-cross-origin"
+                        />
+                      </div>
                     </div>
                   ) : (
                     <div className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-6 text-center text-xs text-slate-500 dark:text-slate-400">

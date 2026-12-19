@@ -211,90 +211,121 @@ export function LeaderboardSection({
           </p>
         </div>
       ) : (
-        <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl overflow-hidden">
-          <div className="divide-y divide-slate-200 dark:divide-[#253553]">
-            {displayedList.slice(0, 50).map((entry, idx) => {
-              const rank = idx + 1;
-              const isMe = entry.userId === user?.uid;
-              const isYt = entry.source === 'yt_chat';
-              const fastestVal =
-                tab === 'web_fastest' ? entry.webFastestMs || entry.fastestMs : entry.fastestMs;
-              return (
-                <div
-                  key={entry.userId}
-                  className={`px-4 py-3 flex items-center justify-between gap-3 ${
-                    isMe ? 'bg-[#F5B942]/15' : ''
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className={`w-8 h-8 rounded-xl text-xs font-extrabold flex items-center justify-center shrink-0 tabular-nums ${
-                        rank === 1
-                          ? 'bg-[#F5B942] text-[#0B1220]'
-                          : rank === 2
-                            ? 'bg-slate-300 text-[#0B1220]'
-                            : rank === 3
-                              ? 'bg-amber-700 text-white'
-                              : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553]'
-                      }`}
-                    >
-                      {rank}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {entry.displayName} {isMe ? '(You)' : ''}
-                        </p>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold shrink-0 ${
-                            isYt ? 'bg-[#EF4444] text-white' : 'bg-[#10B981] text-[#0B1220]'
-                          }`}
-                        >
-                          {entry.source === 'mixed' ? 'Web+YT' : isYt ? 'YT' : 'Web'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        {entry.correctCount}/{entry.answeredCount} correct · Streak {entry.currentStreak} · Best{' '}
-                        {fastestVal ? formatSeconds(fastestVal) : '--'}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`text-sm font-extrabold tabular-nums ${
-                        tab === 'web_fastest'
-                          ? 'text-[#10B981]'
-                          : 'text-amber-600 dark:text-[#F5B942]'
-                      }`}
-                    >
-                      {tab === 'web_fastest' ? formatSeconds(fastestVal || 0) : `${entry.totalPoints} PTS`}
-                    </span>
-                    {/* STRICT OWNER-ONLY DELETE ENTRY BUTTON */}
-                    {isAdmin && onDeleteEntry && (
-                      <button
-                        type="button"
-                        disabled={busyId === entry.userId}
-                        title={`Delete ${entry.displayName} from leaderboard`}
-                        onClick={async () => {
-                          if (!window.confirm(`Remove ${entry.displayName} from the Leaderboard?`)) return;
-                          setBusyId(entry.userId);
-                          try {
-                            await onDeleteEntry(entry.userId);
-                          } finally {
-                            setBusyId(null);
-                          }
-                        }}
-                        className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-[#F43F5E] flex items-center justify-center cursor-pointer disabled:opacity-50"
+        <div className="space-y-2.5">
+          {displayedList.slice(0, 50).map((entry, idx) => {
+            const rank = idx + 1;
+            const isMe = entry.userId === user?.uid;
+            const isYt = entry.source === 'yt_chat';
+            const isTop1 = rank === 1;
+            const isTop2 = rank === 2;
+            const isTop3 = rank === 3;
+            const fastestVal =
+              tab === 'web_fastest' ? entry.webFastestMs || entry.fastestMs : entry.fastestMs;
+            return (
+              <div
+                key={entry.userId}
+                className={`rounded-2xl border px-4 py-3 flex items-center justify-between gap-3 ${
+                  isTop1
+                    ? 'bg-[#1F1A10] border-[#F59E0B] text-[#F8FAFC] cyber-gold-glow'
+                    : isTop2
+                      ? 'bg-[#132033] border-[#38BDF8] text-[#F8FAFC]'
+                      : isTop3
+                        ? 'bg-[#1E1712] border-[#D97706] text-[#F8FAFC]'
+                        : isMe
+                          ? 'bg-[#0C2D48] border-[#22D3EE] text-[#F8FAFC]'
+                          : 'bg-white dark:bg-[#111E33] border-slate-200 dark:border-[#1E3350]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className={`w-9 h-9 rounded-xl text-sm font-black flex items-center justify-center shrink-0 tabular-nums ${
+                      isTop1
+                        ? 'bg-[#F59E0B] text-[#08111F] shadow-[0_0_12px_rgba(245,158,11,0.55)]'
+                        : isTop2
+                          ? 'bg-[#38BDF8] text-[#08111F] shadow-[0_0_10px_rgba(56,189,248,0.45)]'
+                          : isTop3
+                            ? 'bg-[#D97706] text-white shadow-[0_0_10px_rgba(217,119,6,0.45)]'
+                            : 'bg-slate-100 dark:bg-[#08111F] border border-slate-200 dark:border-[#1E3350]'
+                    }`}
+                  >
+                    {isTop1 ? '👑' : isTop2 ? '🥈' : isTop3 ? '🥉' : rank}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <p
+                        className={`text-sm font-extrabold truncate ${
+                          isTop1 || isTop2 || isTop3 || isMe
+                            ? 'text-[#F8FAFC]'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                        {entry.displayName} {isMe ? '(You)' : ''}
+                      </p>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold shrink-0 ${
+                          isYt
+                            ? 'bg-[#E11D48] text-white'
+                            : entry.source === 'mixed'
+                              ? 'bg-[#7C3AED] text-white'
+                              : 'bg-[#064E3B] text-[#34D399]'
+                        }`}
+                      >
+                        {entry.source === 'mixed' ? 'Web+YT' : isYt ? 'YT' : 'Web'}
+                      </span>
+                    </div>
+                    <p
+                      className={`text-xs tabular-nums ${
+                        isTop1 || isTop2 || isTop3 || isMe
+                          ? 'text-[#CBD5E1]'
+                          : 'text-slate-500 dark:text-[#7E93B0]'
+                      }`}
+                    >
+                      {entry.correctCount}/{entry.answeredCount} correct · Streak {entry.currentStreak} · Best{' '}
+                      {fastestVal ? formatSeconds(fastestVal) : '--'}
+                    </p>
                   </div>
                 </div>
-              );
-            })}
-          </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`text-sm font-black tabular-nums ${
+                      tab === 'web_fastest'
+                        ? 'text-[#34D399]'
+                        : isTop1
+                          ? 'text-[#FBBF24]'
+                          : isTop2
+                            ? 'text-[#38BDF8]'
+                            : isTop3
+                              ? 'text-[#FB923C]'
+                              : 'text-amber-600 dark:text-[#F5B942]'
+                    }`}
+                  >
+                    {tab === 'web_fastest' ? formatSeconds(fastestVal || 0) : `${entry.totalPoints} PTS`}
+                  </span>
+                  {/* STRICT OWNER-ONLY DELETE ENTRY BUTTON */}
+                  {isAdmin && onDeleteEntry && (
+                    <button
+                      type="button"
+                      disabled={busyId === entry.userId}
+                      title={`Delete ${entry.displayName} from leaderboard`}
+                      onClick={async () => {
+                        if (!window.confirm(`Remove ${entry.displayName} from the Leaderboard?`)) return;
+                        setBusyId(entry.userId);
+                        try {
+                          await onDeleteEntry(entry.userId);
+                        } finally {
+                          setBusyId(null);
+                        }
+                      }}
+                      className="w-8 h-8 rounded-lg bg-[#2A121D] border border-[#F43F5E] text-[#F43F5E] flex items-center justify-center cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -523,7 +554,7 @@ export function RecordedClassViewer({ record, onBack }: RecordedClassViewerProps
                       className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl px-3 py-2 flex items-center justify-between text-xs"
                     >
                       <span className="font-bold">
-                        #{idx + 1} {winner.name}
+                        {idx === 0 ? '👑' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`} {winner.name}
                       </span>
                       <span className="font-extrabold text-[#F5B942] tabular-nums">
                         {winner.points} PTS

@@ -65,14 +65,14 @@ export function saveLocalClassHistory(records: ClassHistoryRecord[]): void {
 export function parseAnswerOption(text: string): PollOption | null {
   const cleaned = text.trim().toUpperCase();
   if (!cleaned) return null;
-  const exact = cleaned.match(/^[\[\(\s]*([ABCD])[\]\)\.\!\:\-\s]*$/);
+  const exact = cleaned.match(/^[\[\(\s]*([ABCD])[\]\)\.\!\:\-\?\s]*$/);
   if (exact) return exact[1] as PollOption;
   const prefixed = cleaned.match(
-    /^(?:OPTION|OPT|ANS|ANSWER|CHOICE)[\s:\-\.]*([ABCD])(?:\s+(?:SIR|MAM|MA'AM|JI|PK\s+SIR|CORRECT|HOGA|HAI|PLEASE|PLS))?[\.\!\)\s]*$/
+    /^(?:OPTION|OPT|ANS|ANSWER|CHOICE)[\s:\-\.]*[\[\(]?([ABCD])[\]\)]?(?:\s+(?:SIR|MAM|MA'AM|JI|PK\s+SIR|CORRECT|HOGA|HAI|PLEASE|PLS))?[\.\!\?\)\]\s]*$/
   );
   if (prefixed) return prefixed[1] as PollOption;
   const suffixed = cleaned.match(
-    /^[\[\(]?([ABCD])[\]\)\.\!\:\-]*(?:\s+(?:OPTION|OPT|ANS|ANSWER|SIR|MAM|MA'AM|JI|PK\s+SIR|CORRECT|HOGA|HAI|PLEASE|PLS))[\.\!\)\s]*$/
+    /^[\[\(]?([ABCD])[\]\)\.\!\:\-]*(?:\s+(?:OPTION|OPT|ANS|ANSWER|SIR|MAM|MA'AM|JI|PK\s+SIR|CORRECT|HOGA|HAI|PLEASE|PLS))[\.\!\?\)\]\s]*$/
   );
   if (suffixed) return suffixed[1] as PollOption;
   return null;
