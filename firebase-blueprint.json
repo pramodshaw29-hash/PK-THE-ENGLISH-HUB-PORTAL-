@@ -1,0 +1,368 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated student profile storing Gmail identity, optional YouTube handle, status (active/blocked), and timestamps.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "ytHandle": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "blocked"]
+        },
+        "blockedReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "ChannelConfig": {
+      "title": "ChannelConfig",
+      "description": "YouTube channel branding and optional synced stream metadata.",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string", "maxLength": 64 },
+        "channelTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "channelHandle": { "type": "string", "maxLength": 100 },
+        "channelUrl": { "type": "string", "maxLength": 300 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "subscriberCount": { "type": "string", "maxLength": 40 },
+        "activeVideoId": { "type": "string", "maxLength": 32 },
+        "activeSessionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncMode": {
+          "type": "string",
+          "enum": ["api", "manual", "fallback"]
+        },
+        "liveVideos": { "type": "array" },
+        "latestVideos": { "type": "array" },
+        "shorts": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["channelTitle", "activeSessionId", "syncMode", "updatedAt"]
+    },
+    "AdminSecrets": {
+      "title": "AdminSecrets",
+      "description": "Owner-only optional YouTube Data API v3 settings for auto-reading YT chat votes.",
+      "type": "object",
+      "properties": {
+        "youtubeApiKey": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 254 },
+        "chatPollIntervalMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updatedAt"]
+    },
+    "QuizSession": {
+      "title": "QuizSession",
+      "description": "Authoritative live quiz and poll state for a classroom session.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "videoId": { "type": "string", "maxLength": 32 },
+        "videoTitle": { "type": "string", "maxLength": 200 },
+        "videoDescription": { "type": "string", "maxLength": 5000 },
+        "scheduleText": { "type": "string", "maxLength": 300 },
+        "sessionStatus": {
+          "type": "string",
+          "enum": ["idle", "scheduled", "live", "recorded"]
+        },
+        "liveStartedAtMs": { "type": "number" },
+        "isPollActive": { "type": "boolean" },
+        "currentQuestionNo": { "type": "number" },
+        "currentSlidePage": { "type": "number" },
+        "pollStartedAt": { "type": "string", "format": "date-time" },
+        "pollStartedAtMs": { "type": "number" },
+        "timerSeconds": { "type": "number" },
+        "pointsPerQuestion": { "type": "number" },
+        "questionFormat": {
+          "type": "string",
+          "enum": ["mcq", "true_false", "multi_select", "short_text"]
+        },
+        "negativeMarking": { "type": "boolean" },
+        "negativePoints": { "type": "number" },
+        "blindMode": { "type": "boolean" },
+        "streakMultiplier": { "type": "boolean" },
+        "ytChatPollIntervalSec": { "type": "number" },
+        "mirrorChatDuringPollOff": { "type": "boolean" },
+        "deletedChatMessageIds": { "type": "array" },
+        "pinnedAnnouncement": { "type": "string", "maxLength": 300 },
+        "explanationPopup": { "type": "string", "maxLength": 600 },
+        "podiumVisible": { "type": "boolean" },
+        "mutedUsers": { "type": "array" },
+        "profanityList": { "type": "array" },
+        "questionStats": { "type": "object" },
+        "showResult": { "type": "boolean" },
+        "revealedCorrectOption": { "type": "string", "maxLength": 100 },
+        "questionPrompt": { "type": "string", "maxLength": 400 },
+        "counts": { "type": "object" },
+        "fastestResponders": { "type": "array" },
+        "confettiNonce": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "isPollActive",
+        "currentQuestionNo",
+        "currentSlidePage",
+        "timerSeconds",
+        "pointsPerQuestion",
+        "showResult",
+        "revealedCorrectOption",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PollAnswer": {
+      "title": "PollAnswer",
+      "description": "Immutable single-vote submission for a question by a portal or YouTube chat voter.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "questionNo": { "type": "number" },
+        "option": {
+          "type": "string",
+          "enum": ["A", "B", "C", "D", "TRUE", "FALSE", "TEXT"]
+        },
+        "selectedOptions": { "type": "array" },
+        "textAnswer": { "type": "string", "maxLength": 100 },
+        "source": { "type": "string", "enum": ["portal", "yt_chat"] },
+        "responseMs": { "type": "number" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "questionNo",
+        "option",
+        "source",
+        "responseMs",
+        "createdAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public session score, streak, source, and response speed entry without PII.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "source": { "type": "string", "enum": ["portal", "yt_chat", "mixed"] },
+        "totalPoints": { "type": "number" },
+        "correctCount": { "type": "number" },
+        "answeredCount": { "type": "number" },
+        "currentStreak": { "type": "number" },
+        "bestStreak": { "type": "number" },
+        "avgResponseMs": { "type": "number" },
+        "fastestMs": { "type": "number" },
+        "webFastestMs": { "type": "number" },
+        "webAvgResponseMs": { "type": "number" },
+        "lastScoredQuestionNo": { "type": "number" },
+        "lastAdjustReason": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "totalPoints",
+        "correctCount",
+        "answeredCount",
+        "currentStreak",
+        "bestStreak",
+        "avgResponseMs",
+        "fastestMs",
+        "lastScoredQuestionNo",
+        "updatedAt"
+      ]
+    },
+    "PortalChatMessage": {
+      "title": "PortalChatMessage",
+      "description": "Built-in real-time mobile-friendly classroom chat message sent via Portal Chat.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["owner", "student"] },
+        "source": { "type": "string", "enum": ["portal", "yt_chat"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "role", "source", "text", "createdAt"]
+    },
+    "AnswerKeySheet": {
+      "title": "AnswerKeySheet",
+      "description": "Owner-only slide deck index and answer key mapping with skipped-page exclusions.",
+      "type": "object",
+      "properties": {
+        "entries": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["entries", "updatedAt"]
+    },
+    "QuestionBankSheet": {
+      "title": "QuestionBankSheet",
+      "description": "Owner-only imported question bank items.",
+      "type": "object",
+      "properties": {
+        "items": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["items", "updatedAt"]
+    },
+    "ChatFeed": {
+      "title": "ChatFeed",
+      "description": "Latest 50 synced YouTube Live Chat messages for the session.",
+      "type": "object",
+      "properties": {
+        "messages": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messages", "updatedAt"]
+    },
+    "StudentDoubt": {
+      "title": "StudentDoubt",
+      "description": "Raise Hand confusion alert or student question sent during live class.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "type": { "type": "string", "enum": ["raise_hand", "doubt"] },
+        "message": { "type": "string", "maxLength": 300 },
+        "resolved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "type", "resolved", "createdAt"]
+    },
+    "ClassHistoryRecord": {
+      "title": "ClassHistoryRecord",
+      "description": "Saved live or recorded class session with thumbnail, notes, and final leaderboard snapshot.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "videoId": { "type": "string", "maxLength": 32 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "status": { "type": "string", "enum": ["live", "recorded"] },
+        "startedAtIso": { "type": "string", "maxLength": 64 },
+        "savedAtIso": { "type": "string", "maxLength": 64 },
+        "totalQuestions": { "type": "number" },
+        "participantCount": { "type": "number" },
+        "topThree": { "type": "array" },
+        "missedQuestions": { "type": "array" },
+        "savedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "totalQuestions", "participantCount", "savedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Registered student profiles storing Gmail identity, optional YouTube handle, and active/blocked status."
+    },
+    "/portal_config/channel": {
+      "schema": { "$ref": "#/entities/ChannelConfig" },
+      "description": "Channel branding and optional stream config."
+    },
+    "/portal_config/admin_secrets": {
+      "schema": { "$ref": "#/entities/AdminSecrets" },
+      "description": "Owner-only optional YouTube Data API key configuration."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/QuizSession" },
+      "description": "Live quiz room poll state and aggregated vote distributions."
+    },
+    "/sessions/{sessionId}/answers/{answerId}": {
+      "schema": { "$ref": "#/entities/PollAnswer" },
+      "description": "Individual immutable question votes."
+    },
+    "/sessions/{sessionId}/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Ranked student scores and response speeds."
+    },
+    "/sessions/{sessionId}/portal_chat/{messageId}": {
+      "schema": { "$ref": "#/entities/PortalChatMessage" },
+      "description": "Built-in real-time Portal Chat messages."
+    },
+    "/sessions/{sessionId}/answer_key/sheet": {
+      "schema": { "$ref": "#/entities/AnswerKeySheet" },
+      "description": "Owner-only answer key and slide skip configuration."
+    },
+    "/sessions/{sessionId}/question_bank/items": {
+      "schema": { "$ref": "#/entities/QuestionBankSheet" },
+      "description": "Owner-only CSV/JSON imported question bank."
+    },
+    "/sessions/{sessionId}/chat_feed/latest": {
+      "schema": { "$ref": "#/entities/ChatFeed" },
+      "description": "Latest 50 synced YouTube Live Chat messages."
+    },
+    "/sessions/{sessionId}/doubts/{doubtId}": {
+      "schema": { "$ref": "#/entities/StudentDoubt" },
+      "description": "Student Raise Hand alerts and doubts."
+    },
+    "/class_history/{historyId}": {
+      "schema": { "$ref": "#/entities/ClassHistoryRecord" },
+      "description": "Saved Live Class History and Recorded Class Archive."
+    }
+  }
+}

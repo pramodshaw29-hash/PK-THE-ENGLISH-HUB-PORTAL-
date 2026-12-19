@@ -1,0 +1,2964 @@
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import {
+  ArrowLeft,
+  Play,
+  Square,
+  SkipForward,
+  RotateCcw,
+  RefreshCw,
+  Trash2,
+  Undo2,
+  Download,
+  BarChart3,
+  KeyRound,
+  PenTool,
+  Sliders,
+  Eye,
+  EyeOff,
+  CheckCircle2,
+  Zap,
+  HelpCircle,
+  Loader2,
+  Repeat,
+  Trophy,
+  ShieldAlert,
+  Hand,
+  FileDown,
+  Save,
+  Upload,
+  AlertTriangle,
+  Users,
+  Pin,
+  PinOff,
+  Radio,
+  StopCircle,
+  Ban,
+  UserCheck,
+  Search,
+  ChevronDown,
+  Plus,
+  Clock,
+  Shield,
+  Gauge,
+} from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { jsPDF } from 'jspdf';
+import { useAuth } from '../context/AuthContext';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { loadSmartboardSlides, saveSmartboardSlides } from '../lib/smartboardStorage';
+import { launchConfetti, playCorrectSound } from '../lib/soundAndConfetti';
+import {
+  addTodayYtQuota,
+  exportLeaderboardToCsv,
+  exportRegisteredStudentsCsv,
+  extractVideoId,
+  formatSeconds,
+  getTimestampMs,
+  getYouTubeThumbnailUrl,
+  loadTodayYtQuota,
+  normalizeHandle,
+  parseQuestionBankCsv,
+  recalculateQuestionNumbers,
+} from '../lib/utils';
+import type {
+  AnswerKeyEntry,
+  ChannelConfig,
+  ChatMessage,
+  ClassHistoryRecord,
+  FastestResponder,
+  LeaderboardEntry,
+  PollAnswer,
+  PollCounts,
+  PollOption,
+  QuestionAccuracyStat,
+  QuestionBankItem,
+  QuestionFormat,
+  QuizSession,
+  RegisteredStudent,
+  SmartboardSlide,
+  StudentDoubt,
+} from '../types';
+import { SmartboardCanvas } from './SmartboardCanvas';
+import { SetupConfigModal } from './SetupConfigModal';
+
+type AdminTab = 'controls' | 'smartboard' | 'answer_key' | 'analytics' | 'students' | 'moderation';
+
+interface AdminWorkspaceProps {
+  sessionId: string;
+  channel: ChannelConfig;
+  session: QuizSession | null;
+  classHistory: ClassHistoryRecord[];
+  onExitToStudent: () => void;
+  onSyncLocalHistory?: (items: ClassHistoryRecord[]) => void;
+}
+
+const POINTS_CHIPS = [10, 20, 50, 100];
+const TIMER_CHIPS = [10, 15, 30, 45, 60];
+const OPTIONS: PollOption[] = ['A', 'B', 'C', 'D'];
+
+const DEFAULT_SLIDES: SmartboardSlide[] = [
+  { pageNumber: 1, title: 'Intro / Slide 1', background: 'dark_navy', strokes: [], items: [] },
+  { pageNumber: 2, title: 'Question Slide 2', background: 'dark_navy', strokes: [], items: [] },
+  { pageNumber: 3, title: 'Question Slide 3', background: 'dark_navy', strokes: [], items: [] },
+];
+
+export function AdminWorkspace({
+  sessionId,
+  channel,
+  session,
+  classHistory,
+  onExitToStudent,
+  onSyncLocalHistory,
+}: AdminWorkspaceProps) {
+  const { user, isAdmin } = useAuth();
+  const [activeTab, setActiveTab] = useState<AdminTab>('controls');
+  const [setupOpen, setSetupOpen] = useState(false);
+
+  // One-Link Live Setup & Controls State
+  const [activeVideoInput, setActiveVideoInput] = useState(session?.videoId || channel.activeVideoId || '');
+  const [sessionTitle, setSessionTitle] = useState(session?.title || 'P.K. THE ENGLISH HUB — Live MCQ Class');
+  const [videoDescription, setVideoDescription] = useState(
+    session?.videoDescription || 'Free live English MCQ & Grammar Poll Session. रटो नहीं, सीखो!'
+  );
+  const [scheduleText, setScheduleText] = useState(session?.scheduleText || 'Daily Live English Practice');
+  const [announcementInput, setAnnouncementInput] = useState(session?.pinnedAnnouncement || '');
+  const [questionPrompt, setQuestionPrompt] = useState(session?.questionPrompt || '');
+  const [customPoints, setCustomPoints] = useState(String(session?.pointsPerQuestion || 50));
+  const [customTimer, setCustomTimer] = useState(String(session?.timerSeconds || 30));
+
+  // Optional Advanced API Settings (Collapsed by default)
+  const [channelInput, setChannelInput] = useState(
+    channel.channelUrl || channel.channelHandle || 'https://www.youtube.com/@pktheenglishhub'
+  );
+  const [youtubeApiKey, setYoutubeApiKey] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [liveActionLoading, setLiveActionLoading] = useState(false);
+  const [liveStatusFeedback, setLiveStatusFeedback] = useState<string | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+
+  // Moderation State
+  const [profanityInput, setProfanityInput] = useState((session?.profanityList || ['spam', 'scam']).join(', '));
+  const [doubts, setDoubts] = useState<StudentDoubt[]>([]);
+
+  // Registered Students Manager State
+  const [students, setStudents] = useState<RegisteredStudent[]>([]);
+  const [studentSearch, setStudentSearch] = useState('');
+  const [studentStatusFilter, setStudentStatusFilter] = useState<'all' | 'active' | 'blocked'>('all');
+  const [minZeroFloor, setMinZeroFloor] = useState(true);
+  const [customDeltaByUid, setCustomDeltaByUid] = useState<Record<string, string>>({});
+  const [adjustReasonByUid, setAdjustReasonByUid] = useState<Record<string, string>>({});
+  const [studentFeedback, setStudentFeedback] = useState<string | null>(null);
+
+  // Smartboard & Question Bank / Answer Key State
+  const [slides, setSlides] = useState<SmartboardSlide[]>(DEFAULT_SLIDES);
+  const slidesLoadedRef = useRef(false);
+  const [currentSlidePage, setCurrentSlidePage] = useState<number>(session?.currentSlidePage || 1);
+  const [answerKeyEntries, setAnswerKeyEntries] = useState<AnswerKeyEntry[]>([
+    { pageNumber: 1, title: 'Intro / Slide 1', isSkipped: true, questionNo: null, correctOption: 'A' },
+    { pageNumber: 2, title: 'Question Slide 2', isSkipped: false, questionNo: 1, correctOption: 'A' },
+    { pageNumber: 3, title: 'Question Slide 3', isSkipped: false, questionNo: 2, correctOption: 'B' },
+  ]);
+  const [questionBank, setQuestionBank] = useState<QuestionBankItem[]>([]);
+  const [manualCorrectText, setManualCorrectText] = useState('A');
+
+  // Analytics & Unified Voting + Quota Protection State
+  const [currentAnswers, setCurrentAnswers] = useState<PollAnswer[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [ytPollStatus, setYtPollStatus] = useState<string>('Idle');
+  const [quotaUsedToday, setQuotaUsedToday] = useState<number>(() => loadTodayYtQuota());
+  const [ytApiPausedReason, setYtApiPausedReason] = useState<string | null>(null);
+  const [ytPollIntervalSec, setYtPollIntervalSec] = useState<6 | 10 | 15>(
+    (session?.ytChatPollIntervalSec === 6 || session?.ytChatPollIntervalSec === 15
+      ? session.ytChatPollIntervalSec
+      : 10)
+  );
+  const [mirrorDuringPollOff, setMirrorDuringPollOff] = useState<boolean>(
+    session?.mirrorChatDuringPollOff ?? true
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [historyFeedback, setHistoryFeedback] = useState<string | null>(null);
+
+  const ytPageTokenRef = useRef<string>('');
+  const ytChatCacheRef = useRef<ChatMessage[]>([]);
+  const ytVotedIdsRef = useRef<Set<string>>(new Set());
+  const currentAnswersRef = useRef<PollAnswer[]>([]);
+  const lastAggregatePushRef = useRef<number>(0);
+  const autoStoppingRef = useRef<boolean>(false);
+
+  // Strict guard inside component: render nothing for non-owners
+  if (!isAdmin) return null;
+
+  const extractedVideoId = useMemo(() => extractVideoId(activeVideoInput), [activeVideoInput]);
+  const previewThumbUrl = extractedVideoId ? getYouTubeThumbnailUrl(extractedVideoId) : '';
+
+  // Load Smartboard slides from IndexedDB + localStorage fallback on mount
+  useEffect(() => {
+    let active = true;
+    loadSmartboardSlides().then((loaded) => {
+      if (!active) return;
+      if (loaded && loaded.length > 0) {
+        setSlides(loaded);
+      }
+      slidesLoadedRef.current = true;
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Auto-save Smartboard slides once loaded
+  useEffect(() => {
+    if (!slidesLoadedRef.current) return;
+    void saveSmartboardSlides(slides);
+  }, [slides]);
+
+  // Load saved Admin API Key (optional advanced feature)
+  useEffect(() => {
+    if (!user) return;
+    getDoc(doc(db, 'portal_config', 'admin_secrets'))
+      .then((snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as { youtubeApiKey?: string };
+          if (data.youtubeApiKey) setYoutubeApiKey(data.youtubeApiKey);
+        }
+      })
+      .catch(() => {});
+  }, [user]);
+
+  // Load Answer Key & Question Bank from Firestore
+  useEffect(() => {
+    if (!user) return;
+    getDoc(doc(db, 'sessions', sessionId, 'answer_key', 'sheet'))
+      .then((snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as { entries?: AnswerKeyEntry[] };
+          if (data.entries && data.entries.length > 0) {
+            setAnswerKeyEntries(recalculateQuestionNumbers(data.entries));
+          }
+        }
+      })
+      .catch(() => {});
+
+    getDoc(doc(db, 'sessions', sessionId, 'question_bank', 'items'))
+      .then((snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as { items?: QuestionBankItem[] };
+          if (data.items) setQuestionBank(data.items);
+        }
+      })
+      .catch(() => {});
+  }, [sessionId, user]);
+
+  // Sync form fields on initial session load
+  useEffect(() => {
+    if (!session) return;
+    setSessionTitle(session.title);
+    if (session.videoDescription) setVideoDescription(session.videoDescription);
+    if (session.scheduleText) setScheduleText(session.scheduleText);
+    if (session.videoId && !activeVideoInput) setActiveVideoInput(session.videoId);
+    if (session.pinnedAnnouncement !== undefined) setAnnouncementInput(session.pinnedAnnouncement);
+    setCustomPoints(String(session.pointsPerQuestion || 50));
+    setCustomTimer(String(session.timerSeconds || 30));
+    if (session.ytChatPollIntervalSec === 6 || session.ytChatPollIntervalSec === 10 || session.ytChatPollIntervalSec === 15) {
+      setYtPollIntervalSec(session.ytChatPollIntervalSec);
+    }
+    if (typeof session.mirrorChatDuringPollOff === 'boolean') {
+      setMirrorDuringPollOff(session.mirrorChatDuringPollOff);
+    }
+  }, [session?.title]);
+
+  const didResetPollOnMountRef = useRef(false);
+
+  // Ensure session exists with strict default Poll: OFF & reset stale active poll on Admin refresh
+  useEffect(() => {
+    if (!user) return;
+    if (session === null) {
+      const sessionRef = doc(db, 'sessions', sessionId);
+      getDoc(sessionRef).then((snap) => {
+        if (!snap.exists()) {
+          setDoc(sessionRef, {
+            ownerId: user.uid,
+            title: 'P.K. THE ENGLISH HUB — Live MCQ Class',
+            videoId: '',
+            videoTitle: 'P.K. THE ENGLISH HUB — Live MCQ Class',
+            videoDescription: 'Free live English MCQ & Grammar Poll Session. रटो नहीं, सीखो!',
+            scheduleText: 'Daily Live English Practice',
+            sessionStatus: 'idle',
+            liveStartedAtMs: 0,
+            isPollActive: false,
+            currentQuestionNo: 1,
+            currentSlidePage: 1,
+            pollStartedAtMs: 0,
+            timerSeconds: 30,
+            pointsPerQuestion: 50,
+            questionFormat: 'mcq',
+            negativeMarking: false,
+            negativePoints: 10,
+            blindMode: false,
+            streakMultiplier: true,
+            ytChatPollIntervalSec: 10,
+            mirrorChatDuringPollOff: true,
+            deletedChatMessageIds: [],
+            pinnedAnnouncement: '',
+            explanationPopup: '',
+            podiumVisible: false,
+            mutedUsers: [],
+            profanityList: ['spam', 'scam'],
+            questionStats: {},
+            showResult: false,
+            revealedCorrectOption: '',
+            questionPrompt: '',
+            counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
+            fastestResponders: [],
+            confettiNonce: 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `sessions/${sessionId}`));
+        }
+      });
+      return;
+    }
+
+    if (!didResetPollOnMountRef.current) {
+      didResetPollOnMountRef.current = true;
+      if (session.isPollActive) {
+        updateDoc(doc(db, 'sessions', sessionId), {
+          isPollActive: false,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+  }, [user, session, sessionId]);
+
+  // Listen to Registered Students (/users collection, Owner-only)
+  useEffect(() => {
+    if (!user) return;
+    const usersPath = 'users';
+    const qUsers = query(collection(db, 'users'), limit(200));
+    const unsub = onSnapshot(
+      qUsers,
+      (snap) => {
+        const list = snap.docs.map((d) => {
+          const data = d.data() as RegisteredStudent;
+          return {
+            ...data,
+            uid: data.uid || d.id,
+            status: data.status || 'active',
+          };
+        });
+        list.sort((a, b) => (a.displayName || '').localeCompare(b.displayName || ''));
+        setStudents(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, usersPath)
+    );
+    return () => unsub();
+  }, [user]);
+
+  // High-precision timer tick
+  useEffect(() => {
+    if (!session?.isPollActive) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 150);
+    return () => window.clearInterval(id);
+  }, [session?.isPollActive, session?.pollStartedAtMs, session?.pollStartedAt]);
+
+  const currentQ = session?.currentQuestionNo || 1;
+  const activeKeyEntry = useMemo(
+    () => answerKeyEntries.find((e) => !e.isSkipped && e.questionNo === currentQ) || null,
+    [answerKeyEntries, currentQ]
+  );
+
+  useEffect(() => {
+    if (activeKeyEntry) setManualCorrectText(activeKeyEntry.correctOption);
+  }, [activeKeyEntry?.correctOption, currentQ]);
+
+  const timerSeconds = session?.timerSeconds || 30;
+  const startedAt = getTimestampMs(session?.pollStartedAt) || session?.pollStartedAtMs || 0;
+  const remainingMs = session?.isPollActive
+    ? Math.max(0, timerSeconds * 1000 - Math.max(0, nowMs - startedAt))
+    : 0;
+  const remainingSecCeil = Math.ceil(remainingMs / 1000);
+
+  // Listen to Student Doubts & Raise Hand alerts
+  useEffect(() => {
+    if (!user) return;
+    const doubtsPath = `sessions/${sessionId}/doubts`;
+    const qDoubts = query(collection(db, 'sessions', sessionId, 'doubts'), limit(50));
+    const unsub = onSnapshot(
+      qDoubts,
+      (snap) => {
+        setDoubts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as StudentDoubt) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, doubtsPath)
+    );
+    return () => unsub();
+  }, [sessionId, user]);
+
+  // Listen to current question answers
+  useEffect(() => {
+    if (!user) return;
+    const ansPath = `sessions/${sessionId}/answers`;
+    const ansQuery = query(
+      collection(db, 'sessions', sessionId, 'answers'),
+      where('questionNo', '==', currentQ),
+      limit(500)
+    );
+    const unsub = onSnapshot(
+      ansQuery,
+      (snap) => {
+        const docs = snap.docs.map((d) => d.data() as PollAnswer);
+        currentAnswersRef.current = docs;
+        setCurrentAnswers(docs);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, ansPath)
+    );
+    return () => unsub();
+  }, [sessionId, currentQ, user]);
+
+  // Normalized YT Handle -> Student UID map for anti-duplicate Web + YT Chat voting
+  const ytHandleToUidMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const st of students) {
+      const norm = normalizeHandle(st.ytHandle);
+      if (norm) map.set(norm, st.uid);
+    }
+    return map;
+  }, [students]);
+
+  // Listen to Top 200 Leaderboard entries (for live leaderboard + Registered Students mapping)
+  useEffect(() => {
+    if (!user) return;
+    const lbPath = `sessions/${sessionId}/leaderboard`;
+    const lbQuery = query(
+      collection(db, 'sessions', sessionId, 'leaderboard'),
+      orderBy('totalPoints', 'desc'),
+      limit(200)
+    );
+    const unsub = onSnapshot(
+      lbQuery,
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as LeaderboardEntry);
+        list.sort((a, b) => {
+          if (b.totalPoints !== a.totalPoints) return b.totalPoints - a.totalPoints;
+          return (a.avgResponseMs || 999999) - (b.avgResponseMs || 999999);
+        });
+        setLeaderboard(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, lbPath)
+    );
+    return () => unsub();
+  }, [sessionId, user]);
+
+  // Map UID -> { points, rank, lastAdjustReason }
+  const leaderboardByUid = useMemo(() => {
+    const map = new Map<string, { points: number; rank: number | null; entry: LeaderboardEntry }>();
+    leaderboard.forEach((entry, index) => {
+      map.set(entry.userId, { points: entry.totalPoints, rank: index + 1, entry });
+    });
+    return map;
+  }, [leaderboard]);
+
+  // Compute aggregated vote counts & fastest responders
+  const aggregated = useMemo(() => {
+    const counts: PollCounts = { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 };
+    for (const ans of currentAnswers) {
+      if (ans.option === 'A' || ans.option === 'B' || ans.option === 'C' || ans.option === 'D') {
+        counts[ans.option] += 1;
+      } else if (ans.option === 'TRUE') {
+        counts.TRUE = (counts.TRUE || 0) + 1;
+      } else if (ans.option === 'FALSE') {
+        counts.FALSE = (counts.FALSE || 0) + 1;
+      }
+      counts.total += 1;
+      if (ans.source === 'yt_chat') counts.ytChat += 1;
+      else counts.portal += 1;
+    }
+
+    const correctOpt = session?.showResult
+      ? session.revealedCorrectOption || manualCorrectText
+      : activeKeyEntry?.correctOption || manualCorrectText;
+
+    const fastest: FastestResponder[] = [...currentAnswers]
+      .filter((a) => !session?.showResult || a.option.toUpperCase() === correctOpt.toUpperCase())
+      .sort((a, b) => a.responseMs - b.responseMs)
+      .slice(0, 8)
+      .map((a) => ({
+        name: a.displayName,
+        option: a.selectedOptions?.join(',') || a.textAnswer || a.option,
+        responseMs: a.responseMs,
+        source: a.source,
+      }));
+
+    return { counts, fastest };
+  }, [currentAnswers, session?.showResult, session?.revealedCorrectOption, activeKeyEntry, manualCorrectText]);
+
+  // Batch score YouTube Live Chat voters onto Leaderboard when a poll stops / reveals
+  const scoreYtVotersForQuestion = async (
+    chosenCorrect: string,
+    qNo: number,
+    answersSnapshot: PollAnswer[]
+  ) => {
+    const ytAnswers = answersSnapshot.filter((a) => a.source === 'yt_chat');
+    if (ytAnswers.length === 0) return;
+
+    const cleanCorrect = chosenCorrect.trim().toUpperCase();
+    const basePts = session?.pointsPerQuestion || 50;
+    const streakMult = session?.streakMultiplier !== false;
+    const negMarking = Boolean(session?.negativeMarking);
+    const negPts = session?.negativePoints || 10;
+
+    const updates: Array<{ docId: string; payload: Record<string, unknown> }> = [];
+    for (const ans of ytAnswers) {
+      const lbDocId = ans.userId.startsWith('yt_') ? ans.userId : `yt_${ans.userId}`;
+      let prev = leaderboardByUid.get(lbDocId)?.entry;
+      if (!prev) {
+        try {
+          const snap = await getDoc(doc(db, 'sessions', sessionId, 'leaderboard', lbDocId));
+          if (snap.exists()) prev = snap.data() as LeaderboardEntry;
+        } catch {
+          // ignore
+        }
+      }
+      if (prev && prev.lastScoredQuestionNo >= qNo) continue;
+
+      const isCorrect =
+        ans.option.toUpperCase() === cleanCorrect ||
+        (ans.textAnswer || '').trim().toUpperCase() === cleanCorrect ||
+        (ans.selectedOptions || []).join(',').toUpperCase() === cleanCorrect;
+
+      const nextStreak = isCorrect ? (prev?.currentStreak || 0) + 1 : 0;
+      const streakBonus = isCorrect && streakMult && nextStreak >= 3 ? Math.round(basePts * 0.25) : 0;
+      const earned = isCorrect ? basePts + streakBonus : negMarking ? -negPts : 0;
+      const nextTotalPoints = Math.max(-10000, Math.min(1000000, (prev?.totalPoints || 0) + earned));
+      const prevAnswered = prev?.answeredCount || 0;
+      const nextAnswered = prevAnswered + 1;
+      const nextCorrect = (prev?.correctCount || 0) + (isCorrect ? 1 : 0);
+      const nextBestStreak = Math.max(prev?.bestStreak || 0, nextStreak);
+      const respMs = Math.max(50, Math.min(300000, Math.round(ans.responseMs || 1000)));
+      const nextAvgMs =
+        prevAnswered > 0
+          ? Math.round(((prev?.avgResponseMs || respMs) * prevAnswered + respMs) / nextAnswered)
+          : respMs;
+      const nextFastestMs = isCorrect
+        ? prev?.fastestMs && prev.fastestMs > 0
+          ? Math.min(prev.fastestMs, respMs)
+          : respMs
+        : prev?.fastestMs || 0;
+
+      updates.push({
+        docId: lbDocId,
+        payload: {
+          userId: lbDocId,
+          displayName: (ans.displayName || 'YT Viewer').slice(0, 100),
+          source: 'yt_chat',
+          totalPoints: nextTotalPoints,
+          correctCount: nextCorrect,
+          answeredCount: nextAnswered,
+          currentStreak: nextStreak,
+          bestStreak: nextBestStreak,
+          avgResponseMs: nextAvgMs,
+          fastestMs: nextFastestMs,
+          lastScoredQuestionNo: qNo,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    for (let i = 0; i < updates.length; i += 400) {
+      const chunk = updates.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.set(doc(db, 'sessions', sessionId, 'leaderboard', item.docId), item.payload, {
+          merge: true,
+        });
+      }
+      await batch.commit().catch(() => {});
+    }
+  };
+
+  // Auto-stop poll at 0s & update questionStats + score YT Chat voters
+  useEffect(() => {
+    if (!session?.isPollActive || startedAt <= 0 || remainingMs > 0 || autoStoppingRef.current) return;
+    autoStoppingRef.current = true;
+    const chosenCorrect = (
+      session.questionFormat === 'mcq' || !session.questionFormat
+        ? activeKeyEntry?.correctOption || manualCorrectText
+        : manualCorrectText
+    ).toUpperCase();
+
+    const correctVotes = currentAnswers.filter(
+      (a) =>
+        a.option.toUpperCase() === chosenCorrect ||
+        (a.textAnswer || '').trim().toLowerCase() === chosenCorrect.toLowerCase() ||
+        (a.selectedOptions || []).join(',') === chosenCorrect
+    ).length;
+    const totalVotes = currentAnswers.length;
+    const accuracyPct = totalVotes > 0 ? Math.round((correctVotes / totalVotes) * 100) : 0;
+
+    const nextStats = {
+      ...(session.questionStats || {}),
+      [String(currentQ)]: {
+        questionNo: currentQ,
+        prompt: session.questionPrompt || `Question ${currentQ}`,
+        totalVotes,
+        correctVotes,
+        accuracyPct,
+      },
+    };
+
+    updateDoc(doc(db, 'sessions', sessionId), {
+      isPollActive: false,
+      showResult: true,
+      revealedCorrectOption: chosenCorrect,
+      questionStats: nextStats,
+      updatedAt: serverTimestamp(),
+    })
+      .then(() => scoreYtVotersForQuestion(chosenCorrect, currentQ, currentAnswers))
+      .catch(() => {})
+      .finally(() => {
+        autoStoppingRef.current = false;
+      });
+  }, [session?.isPollActive, startedAt, remainingMs, activeKeyEntry, manualCorrectText, sessionId, currentAnswers, currentQ, session]);
+
+  // Throttled broadcast (~1 update/sec) of aggregated counts
+  useEffect(() => {
+    if (!session) return;
+    const prevTotal = session.counts?.total || 0;
+    if (aggregated.counts.total === prevTotal && aggregated.counts.total === 0) return;
+    if (
+      aggregated.counts.A === (session.counts?.A || 0) &&
+      aggregated.counts.B === (session.counts?.B || 0) &&
+      aggregated.counts.C === (session.counts?.C || 0) &&
+      aggregated.counts.D === (session.counts?.D || 0) &&
+      aggregated.counts.total === prevTotal
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const delay = Math.max(0, 1000 - (now - lastAggregatePushRef.current));
+    const timer = window.setTimeout(() => {
+      lastAggregatePushRef.current = Date.now();
+      updateDoc(doc(db, 'sessions', sessionId), {
+        counts: aggregated.counts,
+        fastestResponders: aggregated.fastest,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }, delay);
+
+    return () => window.clearTimeout(timer);
+  }, [aggregated, session, sessionId]);
+
+  useEffect(() => {
+    ytVotedIdsRef.current.clear();
+  }, [currentQ]);
+
+  // Single-Poller SCHEDULED -> Auto-LIVE Watcher (1 quota unit every 20s when API Key configured)
+  useEffect(() => {
+    const vid = session?.videoId || extractedVideoId;
+    if (session?.sessionStatus !== 'scheduled' || !vid || !youtubeApiKey.trim() || ytApiPausedReason) {
+      return;
+    }
+
+    let cancelled = false;
+    const checkBroadcastLive = async () => {
+      try {
+        const res = await fetch('/api/youtube/video', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-youtube-api-key': youtubeApiKey.trim(),
+          },
+          body: JSON.stringify({ videoId: vid }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          isLiveNow?: boolean;
+          quotaUnits?: number;
+          errorCode?: string | null;
+          reason?: string;
+        };
+        if (cancelled) return;
+        setQuotaUsedToday(addTodayYtQuota(data.quotaUnits || 1));
+
+        if (data.errorCode === 'quotaExceeded' || data.errorCode === 'forbidden') {
+          setYtApiPausedReason(
+            data.reason || 'YouTube API quota paused. Portal Chat & Website Poll continue normally.'
+          );
+          return;
+        }
+
+        if (data.ok && data.isLiveNow) {
+          await updateDoc(doc(db, 'sessions', sessionId), {
+            sessionStatus: 'live',
+            liveStartedAtMs: Date.now(),
+            updatedAt: serverTimestamp(),
+          });
+          setLiveStatusFeedback(
+            `YouTube stream went LIVE (${vid})! Waiting room automatically switched to LIVE CLASS ON.`
+          );
+        }
+      } catch {
+        // silent retry on next tick
+      }
+    };
+
+    checkBroadcastLive();
+    const timer = window.setInterval(checkBroadcastLive, 20000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [session?.sessionStatus, session?.videoId, extractedVideoId, youtubeApiKey, ytApiPausedReason, sessionId]);
+
+  // Marathon Quota-Protected YouTube Live Chat Poller (Owner-only single poller)
+  useEffect(() => {
+    const vid = session?.videoId || extractedVideoId;
+    const isLive = session?.sessionStatus === 'live';
+    const isPollOn = Boolean(session?.isPollActive);
+
+    if (!isLive || !vid || !youtubeApiKey.trim()) {
+      setYtPollStatus(
+        isLive
+          ? youtubeApiKey.trim()
+            ? 'No Video Linked'
+            : 'Portal Chat Active (No YT API Key)'
+          : session?.sessionStatus === 'scheduled'
+            ? 'Waiting Room (Watching for Live)'
+            : 'Offline / Idle'
+      );
+      return;
+    }
+
+    if (ytApiPausedReason) {
+      setYtPollStatus('YT API Paused (Portal Poll Active)');
+      return;
+    }
+
+    if (!isPollOn && !mirrorDuringPollOff) {
+      setYtPollStatus('Paused during Poll OFF (Quota Saver)');
+      return;
+    }
+
+    let cancelled = false;
+    const pollChat = async () => {
+      try {
+        const res = await fetch('/api/youtube/livechat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-youtube-api-key': youtubeApiKey.trim(),
+          },
+          body: JSON.stringify({ videoId: vid, pageToken: ytPageTokenRef.current }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          reason?: string;
+          errorCode?: string | null;
+          quotaUnits?: number;
+          nextPageToken?: string;
+          messages?: ChatMessage[];
+        };
+        if (cancelled) return;
+        setQuotaUsedToday(addTodayYtQuota(data.quotaUnits ?? 5));
+
+        if (!data.ok) {
+          if (
+            data.errorCode &&
+            ['quotaExceeded', 'forbidden', 'liveChatDisabled', 'liveChatEnded'].includes(data.errorCode)
+          ) {
+            setYtApiPausedReason(
+              data.reason ||
+                'YouTube API quota exceeded or chat unavailable. Portal Chat & Website Poll continue normally.'
+            );
+          }
+          setYtPollStatus(data.reason || 'Chat sync paused');
+          return;
+        }
+
+        if (data.nextPageToken) ytPageTokenRef.current = data.nextPageToken;
+        const deletedIds = new Set(session?.deletedChatMessageIds || []);
+        const incomingMsgs = (data.messages || []).filter((m) => !deletedIds.has(m.id));
+        setYtPollStatus(
+          isPollOn
+            ? `Synced (${incomingMsgs.length} new · ${ytPollIntervalSec}s)`
+            : `Mirroring Chat (Poll OFF · 18s)`
+        );
+
+        if (incomingMsgs.length > 0) {
+          const merged = [...ytChatCacheRef.current, ...incomingMsgs]
+            .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx && !deletedIds.has(m.id))
+            .slice(-50);
+          ytChatCacheRef.current = merged;
+
+          await setDoc(doc(db, 'sessions', sessionId, 'chat_feed', 'latest'), {
+            messages: merged,
+            updatedAt: serverTimestamp(),
+          });
+
+          // STRICT RULE: Count A/B/C/D votes ONLY when isPollActive === true
+          if (!isPollOn) return;
+
+          const pollStartMs = getTimestampMs(session?.pollStartedAt) || session?.pollStartedAtMs || Date.now();
+          for (const msg of incomingMsgs) {
+            if (!msg.parsedOption || !msg.authorChannelId) continue;
+
+            // Reject chat messages sent before the poll started
+            const msgTime = new Date(msg.publishedAt).getTime();
+            if (Number.isFinite(msgTime) && pollStartMs > 0 && msgTime < pollStartMs) {
+              continue;
+            }
+
+            // Anti-duplicate check: skip YT vote if student linked this YT handle and already voted on Web
+            const linkedUid = ytHandleToUidMap.get(normalizeHandle(msg.author));
+            if (
+              linkedUid &&
+              currentAnswersRef.current.some((a) => a.userId === linkedUid && a.source === 'portal')
+            ) {
+              continue;
+            }
+
+            const safeChanId = msg.authorChannelId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+            if (!safeChanId || ytVotedIdsRef.current.has(safeChanId)) continue;
+            ytVotedIdsRef.current.add(safeChanId);
+
+            const effectiveTime = Number.isFinite(msgTime) && msgTime >= pollStartMs ? msgTime : Date.now();
+            const responseMs = Math.max(50, Math.min(300000, effectiveTime - pollStartMs));
+            const answerId = `q${currentQ}_yt_${safeChanId}`;
+            const answerRef = doc(db, 'sessions', sessionId, 'answers', answerId);
+            const existingAns = await getDoc(answerRef);
+            if (!existingAns.exists()) {
+              await setDoc(answerRef, {
+                userId: safeChanId,
+                displayName: (msg.author || 'YT Viewer').slice(0, 100),
+                questionNo: currentQ,
+                option: msg.parsedOption,
+                source: 'yt_chat',
+                responseMs,
+                submittedAt: serverTimestamp(),
+                createdAt: serverTimestamp(),
+              });
+            }
+          }
+        }
+      } catch {
+        if (!cancelled) setYtPollStatus('Chat sync standby');
+      }
+    };
+
+    const intervalMs = isPollOn ? ytPollIntervalSec * 1000 : 18000;
+    pollChat();
+    const interval = window.setInterval(pollChat, intervalMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [
+    session?.sessionStatus,
+    session?.isPollActive,
+    session?.videoId,
+    session?.pollStartedAtMs,
+    session?.pollStartedAt,
+    session?.deletedChatMessageIds,
+    extractedVideoId,
+    youtubeApiKey,
+    ytApiPausedReason,
+    ytPollIntervalSec,
+    mirrorDuringPollOff,
+    ytHandleToUidMap,
+    currentQ,
+    sessionId,
+  ]);
+
+  const handleUpdateSessionField = async (patch: Record<string, unknown>) => {
+    try {
+      await updateDoc(doc(db, 'sessions', sessionId), {
+        ...patch,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `sessions/${sessionId}`);
+    }
+  };
+
+  // ONE-LINK SCHEDULE CLASS (WAITING ROOM + AUTO-LIVE WATCHER)
+  const handleScheduleClass = async () => {
+    const vid = extractVideoId(activeVideoInput);
+    if (!vid) {
+      setLiveStatusFeedback('Please paste a valid YouTube Video URL or 11-character Video ID first.');
+      return;
+    }
+    setLiveActionLoading(true);
+    setLiveStatusFeedback(null);
+    try {
+      const cleanTitle = sessionTitle.trim() || 'P.K. THE ENGLISH HUB — Live MCQ Class';
+      const cleanDesc =
+        videoDescription.trim() || 'Free live English MCQ & Grammar Poll Session. रटो नहीं, सीखो!';
+
+      await updateDoc(doc(db, 'sessions', sessionId), {
+        sessionStatus: 'scheduled',
+        videoId: vid,
+        title: cleanTitle.slice(0, 140),
+        videoTitle: cleanTitle.slice(0, 200),
+        videoDescription: cleanDesc.slice(0, 5000),
+        scheduleText: scheduleText.trim().slice(0, 300),
+        pinnedAnnouncement: announcementInput.trim().slice(0, 300),
+        ytChatPollIntervalSec: ytPollIntervalSec,
+        mirrorChatDuringPollOff: mirrorDuringPollOff,
+        isPollActive: false,
+        showResult: false,
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(
+        doc(db, 'portal_config', 'channel'),
+        {
+          channelTitle: channel.channelTitle || 'P.K. THE ENGLISH HUB',
+          channelHandle: channel.channelHandle || '@pktheenglishhub',
+          channelUrl: channelInput.trim() || channel.channelUrl || 'https://www.youtube.com/@pktheenglishhub',
+          activeVideoId: vid,
+          activeSessionId: sessionId,
+          syncMode: channel.syncMode || 'manual',
+          liveVideos: [],
+          latestVideos: [],
+          shorts: [],
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      setLiveStatusFeedback(
+        youtubeApiKey.trim()
+          ? `SCHEDULED (${vid})! Waiting Room & Portal Chat are live. Auto-LIVE watcher checking every 20s.`
+          : `SCHEDULED (${vid})! Waiting Room & Portal Chat are live. Click Start Live Class when stream begins.`
+      );
+    } catch (err) {
+      setLiveStatusFeedback(err instanceof Error ? err.message : 'Failed to schedule class.');
+    } finally {
+      setLiveActionLoading(false);
+    }
+  };
+
+  // ONE-LINK START LIVE CLASS (Zero API key required!)
+  const handleStartLiveClass = async () => {
+    const vid = extractVideoId(activeVideoInput);
+    if (!vid) {
+      setLiveStatusFeedback('Please paste a valid YouTube Video URL or 11-character Video ID first.');
+      return;
+    }
+    setLiveActionLoading(true);
+    setLiveStatusFeedback(null);
+    try {
+      const cleanTitle = sessionTitle.trim() || 'P.K. THE ENGLISH HUB — Live MCQ Class';
+      const cleanDesc =
+        videoDescription.trim() || 'Free live English MCQ & Grammar Poll Session. रटो नहीं, सीखो!';
+
+      await updateDoc(doc(db, 'sessions', sessionId), {
+        sessionStatus: 'live',
+        liveStartedAtMs: Date.now(),
+        videoId: vid,
+        title: cleanTitle.slice(0, 140),
+        videoTitle: cleanTitle.slice(0, 200),
+        videoDescription: cleanDesc.slice(0, 5000),
+        scheduleText: scheduleText.trim().slice(0, 300),
+        pinnedAnnouncement: announcementInput.trim().slice(0, 300),
+        ytChatPollIntervalSec: ytPollIntervalSec,
+        mirrorChatDuringPollOff: mirrorDuringPollOff,
+        isPollActive: false,
+        showResult: false,
+        updatedAt: serverTimestamp(),
+      });
+
+      await setDoc(
+        doc(db, 'portal_config', 'channel'),
+        {
+          channelTitle: channel.channelTitle || 'P.K. THE ENGLISH HUB',
+          channelHandle: channel.channelHandle || '@pktheenglishhub',
+          channelUrl: channelInput.trim() || channel.channelUrl || 'https://www.youtube.com/@pktheenglishhub',
+          activeVideoId: vid,
+          activeSessionId: sessionId,
+          syncMode: channel.syncMode || 'manual',
+          liveVideos: [],
+          latestVideos: [],
+          shorts: [],
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      setLiveStatusFeedback(
+        `LIVE CLASS ON (${vid})! Video, Live Chat & Pinned Notice are now live for all students.`
+      );
+    } catch (err) {
+      setLiveStatusFeedback(err instanceof Error ? err.message : 'Failed to start live class.');
+    } finally {
+      setLiveActionLoading(false);
+    }
+  };
+
+  // END LIVE CLASS & AUTO-SAVE AS RECORDED IN CLASS HISTORY
+  const handleEndLiveAndSaveHistory = async () => {
+    setLiveActionLoading(true);
+    setLiveStatusFeedback(null);
+    try {
+      const vid = session?.videoId || extractVideoId(activeVideoInput);
+      const cleanTitle = sessionTitle.trim() || session?.title || 'Live English MCQ Class';
+      const cleanDesc = videoDescription.trim() || session?.videoDescription || '';
+      const statsList = Object.values(session?.questionStats || {}) as QuestionAccuracyStat[];
+      const missed = statsList.filter((s) => s.totalVotes > 0 && s.accuracyPct < 40).slice(0, 20);
+      const nowIso = new Date().toISOString();
+      const startedIso = session?.liveStartedAtMs
+        ? new Date(session.liveStartedAtMs).toISOString()
+        : nowIso;
+      const thumbUrl = vid ? getYouTubeThumbnailUrl(vid) : '';
+      const topThree = leaderboard.slice(0, 3).map((e) => ({ name: e.displayName, points: e.totalPoints }));
+
+      const histId = `hist_${Date.now()}`;
+      const recordPayload: Omit<ClassHistoryRecord, 'id'> = {
+        title: cleanTitle.slice(0, 140),
+        videoId: vid || '',
+        thumbnailUrl: thumbUrl,
+        description: cleanDesc.slice(0, 5000),
+        status: 'recorded',
+        startedAtIso: startedIso,
+        savedAtIso: nowIso,
+        totalQuestions: Math.max(0, currentQ),
+        participantCount: leaderboard.length,
+        topThree,
+        missedQuestions: missed,
+        savedAt: serverTimestamp(),
+      };
+
+      await setDoc(doc(db, 'class_history', histId), recordPayload);
+
+      await updateDoc(doc(db, 'sessions', sessionId), {
+        sessionStatus: 'recorded',
+        isPollActive: false,
+        showResult: false,
+        updatedAt: serverTimestamp(),
+      });
+
+      const localRecord: ClassHistoryRecord = {
+        ...recordPayload,
+        id: histId,
+        savedAt: nowIso,
+      };
+      onSyncLocalHistory?.([localRecord, ...classHistory.filter((c) => c.id !== histId)]);
+
+      setLiveStatusFeedback(
+        'Live Class ended & permanently saved to Live Class History as Recorded (all polls disabled on replay).'
+      );
+    } catch (err) {
+      setLiveStatusFeedback(err instanceof Error ? err.message : 'Failed to end live class.');
+    } finally {
+      setLiveActionLoading(false);
+    }
+  };
+
+  // Optional Advanced Channel & API Sync (never required to go live)
+  const handleSyncChannel = async () => {
+    setSyncLoading(true);
+    setSyncFeedback(null);
+    try {
+      if (youtubeApiKey.trim()) {
+        await setDoc(
+          doc(db, 'portal_config', 'admin_secrets'),
+          { youtubeApiKey: youtubeApiKey.trim(), updatedAt: serverTimestamp() },
+          { merge: true }
+        );
+      }
+
+      const resp = await fetch('/api/youtube/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(youtubeApiKey.trim() ? { 'x-youtube-api-key': youtubeApiKey.trim() } : {}),
+        },
+        body: JSON.stringify({ channelInput, activeVideoInput }),
+      });
+      const result = (await resp.json()) as {
+        ok?: boolean;
+        syncMode?: 'api' | 'manual' | 'fallback';
+        reason?: string;
+        channel?: ChannelConfig;
+      };
+
+      if (!result.ok || !result.channel) {
+        setSyncFeedback(result.reason || 'Channel preferences saved.');
+        return;
+      }
+
+      const ch = result.channel;
+      const channelDoc: ChannelConfig = {
+        channelId: ch.channelId || '',
+        channelTitle: ch.channelTitle || 'P.K. THE ENGLISH HUB',
+        channelHandle: ch.channelHandle || '@pktheenglishhub',
+        channelUrl: ch.channelUrl || channelInput,
+        avatarUrl: ch.avatarUrl || '',
+        subscriberCount: ch.subscriberCount || 'Live Quiz Community',
+        activeVideoId: ch.activeVideoId || extractVideoId(activeVideoInput),
+        activeSessionId: sessionId,
+        syncMode: result.syncMode || 'manual',
+        liveVideos: [],
+        latestVideos: [],
+        shorts: [],
+        updatedAt: serverTimestamp(),
+      };
+
+      await setDoc(doc(db, 'portal_config', 'channel'), channelDoc);
+      setSyncFeedback(
+        youtubeApiKey.trim()
+          ? `Saved YouTube API Key & channel settings (${ch.channelTitle}).`
+          : 'Saved channel URL/handle (using direct YouTube embed without API key).'
+      );
+    } catch (err) {
+      setSyncFeedback(err instanceof Error ? err.message : 'Sync failed');
+    } finally {
+      setSyncLoading(false);
+    }
+  };
+
+  // Poll Actions (automatically ensure sessionStatus === 'live' + serverTimestamp for Fastest Finger)
+  const handleStartPoll = () =>
+    handleUpdateSessionField({
+      sessionStatus: 'live',
+      liveStartedAtMs: session?.liveStartedAtMs || Date.now(),
+      isPollActive: true,
+      showResult: false,
+      revealedCorrectOption: '',
+      podiumVisible: false,
+      explanationPopup: '',
+      pollStartedAt: serverTimestamp(),
+      pollStartedAtMs: Date.now(),
+      questionPrompt: questionPrompt.trim().slice(0, 400),
+    });
+
+  const handleStopPoll = async () => {
+    const chosenCorrect = (
+      session?.questionFormat === 'mcq' || !session?.questionFormat
+        ? activeKeyEntry?.correctOption || manualCorrectText
+        : manualCorrectText
+    ).toUpperCase();
+
+    const correctVotes = currentAnswers.filter(
+      (a) =>
+        a.option.toUpperCase() === chosenCorrect ||
+        (a.textAnswer || '').trim().toLowerCase() === chosenCorrect.toLowerCase() ||
+        (a.selectedOptions || []).join(',') === chosenCorrect
+    ).length;
+    const totalVotes = currentAnswers.length;
+    const accuracyPct = totalVotes > 0 ? Math.round((correctVotes / totalVotes) * 100) : 0;
+
+    await handleUpdateSessionField({
+      isPollActive: false,
+      showResult: true,
+      revealedCorrectOption: chosenCorrect,
+      questionStats: {
+        ...(session?.questionStats || {}),
+        [String(currentQ)]: {
+          questionNo: currentQ,
+          prompt: session?.questionPrompt || `Question ${currentQ}`,
+          totalVotes,
+          correctVotes,
+          accuracyPct,
+        },
+      },
+    });
+
+    await scoreYtVotersForQuestion(chosenCorrect, currentQ, currentAnswers);
+  };
+
+  const handleOneTapRePoll = async () => {
+    const ansSnap = await getDocs(
+      query(
+        collection(db, 'sessions', sessionId, 'answers'),
+        where('questionNo', '==', currentQ),
+        limit(500)
+      )
+    );
+    const batch = writeBatch(db);
+    ansSnap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+
+    await handleUpdateSessionField({
+      sessionStatus: 'live',
+      liveStartedAtMs: session?.liveStartedAtMs || Date.now(),
+      isPollActive: true,
+      showResult: false,
+      revealedCorrectOption: '',
+      pollStartedAt: serverTimestamp(),
+      pollStartedAtMs: Date.now(),
+      counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
+      fastestResponders: [],
+    });
+  };
+
+  const handleNextQuestion = () => {
+    setQuestionPrompt('');
+    handleUpdateSessionField({
+      isPollActive: false,
+      currentQuestionNo: currentQ + 1,
+      pollStartedAtMs: 0,
+      showResult: false,
+      revealedCorrectOption: '',
+      questionPrompt: '',
+      explanationPopup: '',
+      counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
+      fastestResponders: [],
+    });
+  };
+
+  const handleResetCurrentPoll = async () => {
+    const ansSnap = await getDocs(
+      query(
+        collection(db, 'sessions', sessionId, 'answers'),
+        where('questionNo', '==', currentQ),
+        limit(500)
+      )
+    );
+    const batch = writeBatch(db);
+    ansSnap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+
+    await handleUpdateSessionField({
+      isPollActive: false,
+      pollStartedAtMs: 0,
+      showResult: false,
+      revealedCorrectOption: '',
+      counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
+      fastestResponders: [],
+    });
+  };
+
+  const handleRevealPodium = () => {
+    playCorrectSound(false);
+    launchConfetti();
+    handleUpdateSessionField({
+      podiumVisible: true,
+      confettiNonce: (session?.confettiNonce || 0) + 1,
+    });
+  };
+
+  const handleSaveClassHistory = async () => {
+    const vid = session?.videoId || extractedVideoId;
+    const statsList = Object.values(session?.questionStats || {}) as QuestionAccuracyStat[];
+    const missed = statsList.filter((s) => s.totalVotes > 0 && s.accuracyPct < 40).slice(0, 20);
+    const nowIso = new Date().toISOString();
+    const histId = `hist_${Date.now()}`;
+    const payload: Omit<ClassHistoryRecord, 'id'> = {
+      title: (session?.title || sessionTitle || 'Recorded Class').slice(0, 140),
+      videoId: vid || '',
+      thumbnailUrl: vid ? getYouTubeThumbnailUrl(vid) : '',
+      description: (session?.videoDescription || videoDescription || '').slice(0, 5000),
+      status: 'recorded',
+      startedAtIso: session?.liveStartedAtMs ? new Date(session.liveStartedAtMs).toISOString() : nowIso,
+      savedAtIso: nowIso,
+      totalQuestions: currentQ,
+      participantCount: leaderboard.length,
+      topThree: leaderboard.slice(0, 3).map((e) => ({ name: e.displayName, points: e.totalPoints })),
+      missedQuestions: missed,
+      savedAt: serverTimestamp(),
+    };
+    await setDoc(doc(db, 'class_history', histId), payload);
+    onSyncLocalHistory?.([{ ...payload, id: histId, savedAt: nowIso }, ...classHistory]);
+    setHistoryFeedback('Saved class & leaderboard permanently to Live Class History!');
+  };
+
+  const handleExportPdfReport = () => {
+    const docPdf = new jsPDF();
+    docPdf.setFontSize(16);
+    docPdf.text('P.K. THE ENGLISH HUB POLL — Class Report', 14, 20);
+    docPdf.setFontSize(10);
+    docPdf.text(`Session: ${session?.title || 'Live Quiz'}`, 14, 28);
+    docPdf.text(`Total Participants: ${leaderboard.length} | Questions: ${currentQ}`, 14, 34);
+    let y = 46;
+    docPdf.text('Top Performers:', 14, y);
+    y += 7;
+    leaderboard.slice(0, 20).forEach((entry, idx) => {
+      docPdf.text(
+        `${idx + 1}. ${entry.displayName} — ${entry.totalPoints} PTS (${entry.correctCount}/${entry.answeredCount}, ${formatSeconds(entry.avgResponseMs)})`,
+        14,
+        y
+      );
+      y += 6;
+    });
+    docPdf.save('pk_english_hub_session_report.pdf');
+  };
+
+  const handleDeleteLeaderboardRow = async (uid: string, name: string) => {
+    if (!window.confirm(`Remove "${name}" from the Leaderboard?`)) return;
+    await deleteDoc(doc(db, 'sessions', sessionId, 'leaderboard', uid));
+    setHistoryFeedback(`Removed ${name} from leaderboard.`);
+  };
+
+  const handleClearEntireLeaderboard = async () => {
+    if (!window.confirm('Reset and clear the ENTIRE Leaderboard? All current rankings will be deleted.')) return;
+    const lbSnap = await getDocs(query(collection(db, 'sessions', sessionId, 'leaderboard'), limit(500)));
+    const batch = writeBatch(db);
+    lbSnap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    setHistoryFeedback('Entire leaderboard cleared cleanly.');
+  };
+
+  const handleResetFullSession = async () => {
+    if (!window.confirm('Reset entire live session (answers, leaderboard, doubts, and question counter)?')) return;
+    const [ansSnap, lbSnap, doubtsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'sessions', sessionId, 'answers'), limit(500))),
+      getDocs(query(collection(db, 'sessions', sessionId, 'leaderboard'), limit(500))),
+      getDocs(query(collection(db, 'sessions', sessionId, 'doubts'), limit(200))),
+    ]);
+    const batch = writeBatch(db);
+    ansSnap.docs.forEach((d) => batch.delete(d.ref));
+    lbSnap.docs.forEach((d) => batch.delete(d.ref));
+    doubtsSnap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+
+    await handleUpdateSessionField({
+      isPollActive: false,
+      currentQuestionNo: 1,
+      pollStartedAtMs: 0,
+      showResult: false,
+      revealedCorrectOption: '',
+      podiumVisible: false,
+      questionStats: {},
+      counts: { A: 0, B: 0, C: 0, D: 0, TRUE: 0, FALSE: 0, portal: 0, ytChat: 0, total: 0 },
+      fastestResponders: [],
+    });
+    setHistoryFeedback('Full session reset to Question 1.');
+  };
+
+  // Registered Students Actions (Block/Unblock, Points Adjuster, Delete)
+  const handleToggleBlockStudent = async (student: RegisteredStudent) => {
+    if (student.uid === user?.uid) {
+      setStudentFeedback('Owner account cannot be blocked.');
+      return;
+    }
+    const nextStatus = student.status === 'blocked' ? 'active' : 'blocked';
+    const reason =
+      nextStatus === 'blocked'
+        ? adjustReasonByUid[student.uid]?.trim() || 'Access Restricted — Contact P.K. Sir.'
+        : '';
+    await updateDoc(doc(db, 'users', student.uid), {
+      status: nextStatus,
+      blockedReason: reason,
+      updatedAt: serverTimestamp(),
+    });
+    setStudentFeedback(
+      nextStatus === 'blocked'
+        ? `Blocked ${student.displayName} from Live Quiz & Chat.`
+        : `Unblocked ${student.displayName} (Active).`
+    );
+  };
+
+  const handleAdjustStudentPoints = async (student: RegisteredStudent, delta: number) => {
+    if (!Number.isFinite(delta) || delta === 0) return;
+    const currentLb = leaderboardByUid.get(student.uid)?.entry;
+    const currentPts = currentLb?.totalPoints ?? 0;
+    let nextPoints = currentPts + delta;
+    if (minZeroFloor && nextPoints < 0) nextPoints = 0;
+    nextPoints = Math.max(-10000, Math.min(1000000, nextPoints));
+
+    const reasonText = (
+      adjustReasonByUid[student.uid]?.trim() ||
+      `Owner adjustment (${delta > 0 ? `+${delta}` : delta} PTS)`
+    ).slice(0, 200);
+
+    const lbRef = doc(db, 'sessions', sessionId, 'leaderboard', student.uid);
+    if (currentLb) {
+      await updateDoc(lbRef, {
+        totalPoints: nextPoints,
+        lastAdjustReason: reasonText,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(lbRef, {
+        userId: student.uid,
+        displayName: (student.displayName || 'Student').slice(0, 100),
+        photoURL: student.photoURL || '',
+        totalPoints: nextPoints,
+        correctCount: 0,
+        answeredCount: 0,
+        currentStreak: 0,
+        bestStreak: 0,
+        avgResponseMs: 0,
+        fastestMs: 0,
+        lastScoredQuestionNo: 0,
+        lastAdjustReason: reasonText,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    setStudentFeedback(
+      `Updated ${student.displayName}: ${currentPts} → ${nextPoints} PTS (${reasonText})`
+    );
+  };
+
+  const handleDeleteStudent = async (student: RegisteredStudent) => {
+    if (student.uid === user?.uid) {
+      setStudentFeedback('Owner account cannot be deleted from here.');
+      return;
+    }
+    if (
+      !window.confirm(
+        `Permanently delete "${student.displayName}" (${student.email}) and remove their leaderboard score?`
+      )
+    ) {
+      return;
+    }
+    await Promise.all([
+      deleteDoc(doc(db, 'users', student.uid)),
+      deleteDoc(doc(db, 'sessions', sessionId, 'leaderboard', student.uid)).catch(() => {}),
+    ]);
+    setStudentFeedback(`Deleted student ${student.displayName} cleanly.`);
+  };
+
+  // Smartboard Slides -> Answer Key sync (never changes currentQuestionNo)
+  const persistAnswerKey = (entries: AnswerKeyEntry[]) => {
+    setDoc(doc(db, 'sessions', sessionId, 'answer_key', 'sheet'), {
+      entries,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  };
+
+  const handleUpdateSlides = (nextSlides: SmartboardSlide[]) => {
+    setSlides(nextSlides);
+    setAnswerKeyEntries((prev) => {
+      const merged: AnswerKeyEntry[] = nextSlides.map((s) => {
+        const existing = prev.find((e) => e.pageNumber === s.pageNumber);
+        return (
+          existing || {
+            pageNumber: s.pageNumber,
+            title: s.title,
+            isSkipped: false,
+            questionNo: null,
+            correctOption: 'A',
+          }
+        );
+      });
+      const rec = recalculateQuestionNumbers(merged);
+      persistAnswerKey(rec);
+      return rec;
+    });
+  };
+
+  const handleCsvQuestionUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const txt = await file.text();
+    let parsed: QuestionBankItem[] = [];
+    if (file.name.toLowerCase().endsWith('.json')) {
+      try {
+        parsed = JSON.parse(txt) as QuestionBankItem[];
+      } catch {
+        parsed = [];
+      }
+    } else {
+      parsed = parseQuestionBankCsv(txt);
+    }
+    if (parsed.length > 0) {
+      setQuestionBank(parsed);
+      await setDoc(doc(db, 'sessions', sessionId, 'question_bank', 'items'), {
+        items: parsed.slice(0, 200),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    e.target.value = '';
+  };
+
+  const handleLaunchBankItem = (item: QuestionBankItem) => {
+    setQuestionPrompt(item.prompt);
+    setManualCorrectText(item.correctAnswer);
+    handleUpdateSessionField({
+      sessionStatus: 'live',
+      liveStartedAtMs: session?.liveStartedAtMs || Date.now(),
+      currentQuestionNo: item.questionNo,
+      questionFormat: item.format,
+      questionPrompt: item.prompt.slice(0, 400),
+      isPollActive: true,
+      showResult: false,
+      revealedCorrectOption: '',
+      pollStartedAt: serverTimestamp(),
+      pollStartedAtMs: Date.now(),
+    });
+  };
+
+  const filteredStudents = useMemo(() => {
+    const q = studentSearch.trim().toLowerCase();
+    return students.filter((s) => {
+      if (studentStatusFilter !== 'all' && s.status !== studentStatusFilter) return false;
+      if (!q) return true;
+      return (
+        (s.displayName || '').toLowerCase().includes(q) ||
+        (s.email || '').toLowerCase().includes(q)
+      );
+    });
+  }, [students, studentSearch, studentStatusFilter]);
+
+  const raisedHandsCount = doubts.filter((d) => d.type === 'raise_hand' && !d.resolved).length;
+  const openDoubts = doubts.filter((d) => d.type === 'doubt' && !d.resolved);
+  const missedQuestions = (Object.values(session?.questionStats || {}) as QuestionAccuracyStat[]).filter(
+    (s) => s.totalVotes > 0 && s.accuracyPct < 40
+  );
+  const isLiveNow = session?.sessionStatus === 'live';
+  const isScheduled = session?.sessionStatus === 'scheduled';
+
+  return (
+    <div className="w-full space-y-4 pb-20 lg:pb-8">
+      {/* Top Studio Header */}
+      <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onExitToStudent}
+            className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Student View
+          </button>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm sm:text-base font-extrabold text-amber-600 dark:text-[#F5B942]">
+                Owner Studio & Infinite Smartboard
+              </h1>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                  isLiveNow
+                    ? 'bg-[#EF4444] text-white'
+                    : isScheduled
+                      ? 'bg-[#F5B942] text-[#0B1220]'
+                      : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-slate-500 dark:text-slate-300'
+                }`}
+              >
+                {isLiveNow ? 'LIVE ON AIR' : isScheduled ? 'SCHEDULED · WAITING' : 'OFFLINE / IDLE'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Verified Owner: {user?.email}</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-[#0B1220] border border-amber-300 dark:border-[#253553] text-xs font-extrabold text-amber-700 dark:text-[#F5B942] inline-flex items-center gap-1.5 tabular-nums">
+            <Hand className="w-3.5 h-3.5" />
+            {raisedHandsCount} Hands
+          </span>
+          <button
+            type="button"
+            onClick={() => setSetupOpen(true)}
+            className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold text-[#F5B942] inline-flex items-center gap-1 cursor-pointer"
+          >
+            <HelpCircle className="w-4 h-4" />
+            Config
+          </button>
+        </div>
+      </div>
+
+      {/* 6 Top Owner Navigation Tabs */}
+      <nav className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-1.5 gap-1.5">
+        {[
+          { id: 'controls' as const, label: 'One-Link Live Setup', icon: Sliders },
+          { id: 'smartboard' as const, label: 'Smartboard (Fullscreen)', icon: PenTool },
+          { id: 'answer_key' as const, label: 'Q-Bank & Key', icon: KeyRound },
+          { id: 'analytics' as const, label: 'Analytics & LB', icon: BarChart3 },
+          { id: 'students' as const, label: `Students (${students.length})`, icon: Users },
+          { id: 'moderation' as const, label: `Doubts (${openDoubts.length})`, icon: ShieldAlert },
+        ].map((t) => {
+          const Icon = t.icon;
+          const active = activeTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setActiveTab(t.id)}
+              className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                active
+                  ? 'bg-[#F5B942] text-[#0B1220]'
+                  : 'bg-slate-100 dark:bg-[#0B1220] text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="truncate">{t.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Non-Blocking YouTube API Warning Banner (Owner-only; Portal Chat & Website Poll never stop) */}
+      {ytApiPausedReason && (
+        <div className="bg-amber-50 dark:bg-[#131D31] border-2 border-[#F5B942] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <AlertTriangle className="w-4 h-4 text-[#F5B942] shrink-0" />
+            <div>
+              <p className="font-extrabold text-amber-800 dark:text-[#F5B942]">
+                YouTube API Sync Notice (Non-Blocking)
+              </p>
+              <p className="text-[11px] text-slate-700 dark:text-slate-300">
+                {ytApiPausedReason} — Built-in Portal Chat & Website A/B/C/D Polls continue working at 100%.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setYtApiPausedReason(null)}
+            className="px-3 py-1.5 rounded-xl bg-[#F5B942] text-[#0B1220] text-xs font-extrabold cursor-pointer"
+          >
+            Retry / Resume YT Sync
+          </button>
+        </div>
+      )}
+
+      {/* Persistent Poll Controller Bar */}
+      <section className="bg-white dark:bg-[#131D31] border-2 border-[#253553] rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span
+              className={`px-3 py-1 rounded-lg font-extrabold ${
+                session?.isPollActive
+                  ? 'bg-[#EF4444] text-white'
+                  : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-amber-600 dark:text-[#F5B942]'
+              }`}
+            >
+              {session?.isPollActive ? `POLL ON · ${remainingSecCeil}s` : 'POLL: OFF'}
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-[#F5B942] text-[#0B1220] font-extrabold tabular-nums">
+              Q.{currentQ}
+            </span>
+            <span className="text-slate-500 dark:text-slate-400 font-bold tabular-nums">
+              Slide Page {currentSlidePage} (Decoupled) · {session?.pointsPerQuestion || 50} PTS
+            </span>
+          </div>
+
+          {/* Question Format + Answer Key Selector */}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={session?.questionFormat || 'mcq'}
+              onChange={(e) =>
+                handleUpdateSessionField({ questionFormat: e.target.value as QuestionFormat })
+              }
+              className="bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl px-2.5 py-1.5 text-xs font-bold"
+            >
+              <option value="mcq">MCQ (A/B/C/D)</option>
+              <option value="true_false">True / False</option>
+              <option value="multi_select">Multi-Select</option>
+              <option value="short_text">Short-Text / Numerical</option>
+            </select>
+
+            {(session?.questionFormat || 'mcq') === 'mcq' ? (
+              <div className="flex items-center gap-1">
+                <span className="text-xs font-bold text-slate-400">Key:</span>
+                {OPTIONS.map((opt) => {
+                  const selected = (activeKeyEntry?.correctOption || manualCorrectText) === opt;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => {
+                        setManualCorrectText(opt);
+                        if (activeKeyEntry) {
+                          const updated = answerKeyEntries.map((e) =>
+                            e.pageNumber === activeKeyEntry.pageNumber ? { ...e, correctOption: opt } : e
+                          );
+                          setAnswerKeyEntries(updated);
+                          persistAnswerKey(updated);
+                        }
+                      }}
+                      className={`w-7 h-7 rounded-lg text-xs font-extrabold cursor-pointer ${
+                        selected
+                          ? 'bg-[#10B981] text-[#0B1220]'
+                          : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553]'
+                      }`}
+                    >
+                      {opt}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <input
+                type="text"
+                value={manualCorrectText}
+                onChange={(e) => setManualCorrectText(e.target.value)}
+                placeholder="Correct key (e.g. TRUE or A,C)"
+                className="w-36 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold"
+              />
+            )}
+          </div>
+        </div>
+
+        {/* Action Buttons + Mode Toggles */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-[#253553]">
+          <div className="flex flex-wrap items-center gap-2">
+            {!session?.isPollActive ? (
+              <button
+                type="button"
+                onClick={handleStartPoll}
+                className="px-4 py-2.5 rounded-xl bg-[#10B981] hover:bg-emerald-400 text-[#0B1220] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                START POLL
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStopPoll}
+                className="px-4 py-2.5 rounded-xl bg-[#EF4444] hover:bg-red-500 text-white font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                STOP POLL
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleNextQuestion}
+              className="px-3.5 py-2.5 rounded-xl bg-[#F5B942] hover:bg-[#e5aa35] text-[#0B1220] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+              Next Question
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOneTapRePoll}
+              className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Repeat className="w-3.5 h-3.5 text-sky-400" />
+              One-Tap Re-Poll
+            </button>
+
+            <button
+              type="button"
+              onClick={handleResetCurrentPoll}
+              className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-[#F43F5E] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Poll
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRevealPodium}
+              className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-[#F5B942] text-[#F5B942] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Trophy className="w-3.5 h-3.5" />
+              Reveal Podium
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => handleUpdateSessionField({ blindMode: !session?.blindMode })}
+              className={`px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                session?.blindMode
+                  ? 'bg-[#F5B942] border-[#F5B942] text-[#0B1220]'
+                  : 'bg-slate-100 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
+              }`}
+            >
+              Silent Poll: {session?.blindMode ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleUpdateSessionField({ negativeMarking: !session?.negativeMarking })}
+              className={`px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                session?.negativeMarking
+                  ? 'bg-[#EF4444] border-[#EF4444] text-white'
+                  : 'bg-slate-100 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
+              }`}
+            >
+              Negative: {session?.negativeMarking ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleUpdateSessionField({ streakMultiplier: !session?.streakMultiplier })}
+              className={`px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                session?.streakMultiplier
+                  ? 'bg-[#10B981] border-[#10B981] text-[#0B1220]'
+                  : 'bg-slate-100 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
+              }`}
+            >
+              Streak Bonus: {session?.streakMultiplier ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* TAB 1: ONE-LINK LIVE SETUP & CONTROLS */}
+      {activeTab === 'controls' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Left: One-Link Live Setup (Zero Forced API Key) */}
+          <div className="lg:col-span-7 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-extrabold flex items-center gap-2">
+                  <Radio className="w-4 h-4 text-[#EF4444]" />
+                  One-Link Live Class Setup (No API Key Required)
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Paste your YouTube Live link below to go live immediately with Video + Live Chat + Pinned Comment.
+                </p>
+              </div>
+              {extractedVideoId && (
+                <span className="px-2.5 py-1 rounded-lg bg-[#10B981] text-[#0B1220] text-[11px] font-extrabold font-mono">
+                  ID: {extractedVideoId}
+                </span>
+              )}
+            </div>
+
+            {/* YouTube Link Input + Instant Thumbnail Preview */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+              <div className="sm:col-span-8 space-y-2">
+                <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                  YouTube Live Video URL or Video ID
+                </label>
+                <input
+                  type="text"
+                  value={activeVideoInput}
+                  onChange={(e) => setActiveVideoInput(e.target.value)}
+                  placeholder="https://youtube.com/live/... or https://youtu.be/... or 11-char ID"
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-medium"
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Supports <code className="font-mono">youtube.com/live/ID</code>,{' '}
+                  <code className="font-mono">youtu.be/ID</code>, <code className="font-mono">watch?v=ID</code>, or raw ID.
+                </p>
+              </div>
+
+              <div className="sm:col-span-4">
+                {previewThumbUrl ? (
+                  <div className="rounded-xl overflow-hidden border border-[#253553] bg-[#0B1220] aspect-video">
+                    <img
+                      src={previewThumbUrl}
+                      alt="YouTube preview thumbnail"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#253553] bg-slate-50 dark:bg-[#0B1220] aspect-video flex items-center justify-center text-[11px] text-slate-400 font-semibold text-center p-2">
+                    Thumbnail preview appears here
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                  Class / Session Title
+                </label>
+                <input
+                  type="text"
+                  value={sessionTitle}
+                  onChange={(e) => setSessionTitle(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">Schedule Note</label>
+                <input
+                  type="text"
+                  value={scheduleText}
+                  onChange={(e) => setScheduleText(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                Class Description / Notes (Shown below video & saved in History)
+              </label>
+              <textarea
+                rows={2}
+                value={videoDescription}
+                onChange={(e) => setVideoDescription(e.target.value)}
+                placeholder="Topic summary, PDF notes info, or homework instructions..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs resize-none"
+              />
+            </div>
+
+            {/* Real-Time Pinned Comment / Message Box */}
+            <div className="bg-slate-50 dark:bg-[#0B1220] border border-amber-300 dark:border-[#F5B942]/40 rounded-xl p-3 space-y-2">
+              <label className="text-xs font-extrabold text-amber-700 dark:text-[#F5B942] flex items-center gap-1.5">
+                <Pin className="w-3.5 h-3.5" />
+                Pinned Comment / Live Announcement (Updates Live Room instantly)
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  value={announcementInput}
+                  onChange={(e) => setAnnouncementInput(e.target.value)}
+                  placeholder="e.g., Question 5 tricky hai — dhyan se padho! रटो नहीं, सीखो!"
+                  className="flex-1 min-w-[200px] px-3 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleUpdateSessionField({ pinnedAnnouncement: announcementInput.trim().slice(0, 300) })
+                  }
+                  className="px-3.5 py-2 rounded-xl bg-[#F5B942] text-[#0B1220] text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Pin className="w-3.5 h-3.5" />
+                  Pin
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnnouncementInput('');
+                    handleUpdateSessionField({ pinnedAnnouncement: '' });
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs font-bold text-[#F43F5E] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <PinOff className="w-3.5 h-3.5" />
+                  Unpin
+                </button>
+              </div>
+            </div>
+
+            {/* Schedule Waiting Room, Start Live Class & End Live & Save to History */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={liveActionLoading}
+                onClick={handleScheduleClass}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl bg-[#F5B942] hover:bg-[#e5aa35] text-[#0B1220] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {liveActionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4" />}
+                Schedule Waiting Room
+              </button>
+
+              <button
+                type="button"
+                disabled={liveActionLoading}
+                onClick={handleStartLiveClass}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl bg-[#10B981] hover:bg-emerald-400 text-[#0B1220] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {liveActionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Radio className="w-4 h-4" />}
+                Start Live Class
+              </button>
+
+              <button
+                type="button"
+                disabled={liveActionLoading}
+                onClick={handleEndLiveAndSaveHistory}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl bg-[#EF4444] hover:bg-red-500 text-white font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {liveActionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <StopCircle className="w-4 h-4" />}
+                End & Save History
+              </button>
+            </div>
+
+            {liveStatusFeedback && (
+              <p className="text-xs font-bold text-[#10B981] bg-slate-50 dark:bg-[#0B1220] border border-[#10B981]/50 rounded-xl p-3">
+                {liveStatusFeedback}
+              </p>
+            )}
+
+            {/* Collapsed Optional Advanced Settings + Marathon Quota Protection */}
+            <details className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-3.5" open>
+              <summary className="cursor-pointer text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center justify-between select-none">
+                <span>YT Live Chat Auto-Voter, Auto-LIVE & Marathon Quota Controls</span>
+                <ChevronDown className="w-4 h-4 text-slate-400" />
+              </summary>
+              <div className="pt-3 mt-3 border-t border-slate-200 dark:border-[#253553] space-y-3">
+                {/* Quota Meter + Poll Interval Controls */}
+                <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-xl p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-extrabold inline-flex items-center gap-1.5 text-amber-600 dark:text-[#F5B942]">
+                      <Gauge className="w-4 h-4" />
+                      Quota Used Today: ~{quotaUsedToday.toLocaleString()} / 10,000 units
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                      Status: {ytPollStatus}
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-[#0B1220] overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        quotaUsedToday > 8500
+                          ? 'bg-[#EF4444]'
+                          : quotaUsedToday > 6000
+                            ? 'bg-[#F5B942]'
+                            : 'bg-[#10B981]'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.round((quotaUsedToday / 10000) * 100))}%` }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-bold text-slate-500 dark:text-slate-300">
+                        Poll Speed:
+                      </span>
+                      {([6, 10, 15] as const).map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => {
+                            setYtPollIntervalSec(sec);
+                            void handleUpdateSessionField({ ytChatPollIntervalSec: sec });
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                            ytPollIntervalSec === sec
+                              ? 'bg-[#F5B942] text-[#0B1220]'
+                              : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553]'
+                          }`}
+                        >
+                          {sec}s {sec === 10 ? '(Balanced)' : sec === 6 ? '(Fast)' : '(Eco)'}
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !mirrorDuringPollOff;
+                        setMirrorDuringPollOff(next);
+                        void handleUpdateSessionField({ mirrorChatDuringPollOff: next });
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border cursor-pointer ${
+                        mirrorDuringPollOff
+                          ? 'bg-[#10B981] border-[#10B981] text-[#0B1220]'
+                          : 'bg-slate-100 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553] text-slate-500'
+                      }`}
+                    >
+                      Mirror YT Chat during Poll OFF: {mirrorDuringPollOff ? 'ON (18s)' : 'OFF (Quota Saver)'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                    YouTube Channel URL / Handle
+                  </label>
+                  <input
+                    type="text"
+                    value={channelInput}
+                    onChange={(e) => setChannelInput(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                    Optional YouTube Data API v3 Key
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showApiKey ? 'text' : 'password'}
+                      value={youtubeApiKey}
+                      onChange={(e) => setYoutubeApiKey(e.target.value)}
+                      placeholder="AIzaSy... (optional)"
+                      className="w-full pl-3 pr-10 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKey((s) => !s)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400"
+                    >
+                      {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-amber-700 dark:text-[#F5B942] flex items-start gap-1.5 pt-1">
+                    <Shield className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      Security Tip: In Google Cloud Console, restrict your API key to <strong>YouTube Data API v3</strong> and your deployed website URL (HTTP referrer).
+                    </span>
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={syncLoading}
+                  onClick={handleSyncChannel}
+                  className="px-4 py-2 rounded-xl bg-[#F5B942] text-[#0B1220] font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {syncLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  Save Advanced Settings
+                </button>
+                {syncFeedback && (
+                  <p className="text-xs font-bold text-[#10B981]">{syncFeedback}</p>
+                )}
+              </div>
+            </details>
+          </div>
+
+          {/* Right: Points, Timer & Question Prompt */}
+          <div className="lg:col-span-5 space-y-5">
+            <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-4">
+              <h2 className="text-sm font-extrabold">Points & Timer Presets</h2>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                  Points per Question ({session?.pointsPerQuestion || 50} PTS)
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {POINTS_CHIPS.map((pts) => (
+                    <button
+                      key={pts}
+                      type="button"
+                      onClick={() => {
+                        setCustomPoints(String(pts));
+                        handleUpdateSessionField({ pointsPerQuestion: pts });
+                      }}
+                      className={`px-4 py-2 rounded-xl text-xs font-extrabold tabular-nums cursor-pointer ${
+                        session?.pointsPerQuestion === pts
+                          ? 'bg-[#F5B942] text-[#0B1220]'
+                          : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553]'
+                      }`}
+                    >
+                      {pts}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={customPoints}
+                    onChange={(e) => setCustomPoints(e.target.value)}
+                    onBlur={() =>
+                      handleUpdateSessionField({
+                        pointsPerQuestion: Math.max(1, Math.min(1000, Number(customPoints) || 50)),
+                      })
+                    }
+                    className="w-20 px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold text-center tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                  Timer Duration ({session?.timerSeconds || 30}s)
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {TIMER_CHIPS.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        setCustomTimer(String(sec));
+                        handleUpdateSessionField({ timerSeconds: sec });
+                      }}
+                      className={`px-3.5 py-2 rounded-xl text-xs font-extrabold tabular-nums cursor-pointer ${
+                        session?.timerSeconds === sec
+                          ? 'bg-[#10B981] text-[#0B1220]'
+                          : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553]'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={5}
+                    max={300}
+                    value={customTimer}
+                    onChange={(e) => setCustomTimer(e.target.value)}
+                    onBlur={() =>
+                      handleUpdateSessionField({
+                        timerSeconds: Math.max(5, Math.min(300, Number(customTimer) || 30)),
+                      })
+                    }
+                    className="w-20 px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold text-center tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                  Optional Live Question Text for Q.{currentQ}
+                </label>
+                <input
+                  type="text"
+                  value={questionPrompt}
+                  onChange={(e) => setQuestionPrompt(e.target.value)}
+                  placeholder="Enter question headline..."
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('smartboard')}
+                className="w-full min-h-[44px] rounded-xl bg-[#F5B942] hover:bg-[#e5aa35] text-[#0B1220] font-extrabold text-xs inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <PenTool className="w-4 h-4" />
+                Open Fullscreen Infinite Smartboard
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: INFINITE-SPACE SMARTBOARD (OPENS DIRECTLY IN FULLSCREEN) */}
+      {activeTab === 'smartboard' && (
+        <SmartboardCanvas
+          slides={slides}
+          currentPage={currentSlidePage}
+          onChangePage={(page) => {
+            setCurrentSlidePage(page);
+            handleUpdateSessionField({ currentSlidePage: page });
+          }}
+          onUpdateSlides={handleUpdateSlides}
+          onPushExplanation={(text) => handleUpdateSessionField({ explanationPopup: text })}
+          quickPoll={{
+            session,
+            currentQuestionNo: currentQ,
+            remainingSecCeil,
+            onStartPoll: handleStartPoll,
+            onStopPoll: handleStopPoll,
+            onNextQuestion: handleNextQuestion,
+            onResetPoll: handleResetCurrentPoll,
+            onChangeTimer: (sec) => {
+              setCustomTimer(String(sec));
+              handleUpdateSessionField({ timerSeconds: sec });
+            },
+            onChangePoints: (pts) => {
+              setCustomPoints(String(pts));
+              handleUpdateSessionField({ pointsPerQuestion: pts });
+            },
+            onTriggerCelebration: handleRevealPodium,
+          }}
+          onExitFullscreen={() => setActiveTab('controls')}
+        />
+      )}
+
+      {/* TAB 3: QUESTION BANK & ANSWER KEY MANAGER */}
+      {activeTab === 'answer_key' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Left: Slide Answer Key & Skip Manager */}
+          <div className="lg:col-span-7 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+            <div>
+              <h2 className="text-sm font-extrabold">Slide Answer Key & Skip Non-Question Pages</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Mark Intro/Explanation slides as Skipped. Remaining slides auto-renumber cleanly as Q.1, Q.2, Q.3...
+              </p>
+            </div>
+
+            <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+              {answerKeyEntries.map((entry) => {
+                const slideObj = slides.find((s) => s.pageNumber === entry.pageNumber);
+                return (
+                  <div
+                    key={entry.pageNumber}
+                    className={`border rounded-xl p-3 space-y-2 ${
+                      entry.isSkipped
+                        ? 'bg-slate-50 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553] opacity-65'
+                        : 'bg-slate-50 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {slideObj?.imageDataUrl ? (
+                          <img
+                            src={slideObj.imageDataUrl}
+                            alt={`Page ${entry.pageNumber}`}
+                            className="w-12 h-9 rounded-lg object-cover border border-[#253553] shrink-0"
+                          />
+                        ) : (
+                          <div className="w-12 h-9 rounded-lg bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] flex items-center justify-center text-[10px] font-bold shrink-0">
+                            P.{entry.pageNumber}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-extrabold">Page {entry.pageNumber}</span>
+                            {entry.isSkipped ? (
+                              <span className="text-[10px] font-bold text-[#F43F5E]">Skipped</span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-[#F5B942] text-[#0B1220] text-[10px] font-extrabold tabular-nums">
+                                Q.{entry.questionNo}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 truncate">{entry.title}</p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const updated = recalculateQuestionNumbers(
+                            answerKeyEntries.map((e) =>
+                              e.pageNumber === entry.pageNumber ? { ...e, isSkipped: !e.isSkipped } : e
+                            )
+                          );
+                          setAnswerKeyEntries(updated);
+                          persistAnswerKey(updated);
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer ${
+                          entry.isSkipped
+                            ? 'bg-[#10B981] text-[#0B1220]'
+                            : 'bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-[#F43F5E]'
+                        }`}
+                      >
+                        {entry.isSkipped ? (
+                          <>
+                            <Undo2 className="w-3 h-3" />
+                            Restore
+                          </>
+                        ) : (
+                          <>
+                            <Trash2 className="w-3 h-3" />
+                            Skip Page
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    {!entry.isSkipped && (
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {OPTIONS.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => {
+                              const updated = answerKeyEntries.map((e) =>
+                                e.pageNumber === entry.pageNumber ? { ...e, correctOption: opt } : e
+                              );
+                              setAnswerKeyEntries(updated);
+                              persistAnswerKey(updated);
+                            }}
+                            className={`py-1.5 rounded-lg text-xs font-extrabold flex items-center justify-center gap-1 cursor-pointer ${
+                              entry.correctOption === opt
+                                ? 'bg-[#10B981] text-[#0B1220]'
+                                : 'bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553]'
+                            }`}
+                          >
+                            {entry.correctOption === opt && <CheckCircle2 className="w-3 h-3" />}
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Right: Question Bank CSV / JSON Importer & One-Tap Launch */}
+          <div className="lg:col-span-5 bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-extrabold">Question Bank (CSV / JSON)</h2>
+              <label className="px-3 py-1.5 rounded-xl bg-[#F5B942] text-[#0B1220] text-xs font-extrabold flex items-center gap-1.5 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                Import CSV/JSON
+                <input type="file" accept=".csv,.json" className="hidden" onChange={handleCsvQuestionUpload} />
+              </label>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              One-tap launch pre-loaded questions directly to the live poll.
+            </p>
+
+            {questionBank.length === 0 ? (
+              <div className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-5 text-xs text-slate-500 dark:text-slate-400">
+                No CSV/JSON questions imported yet. Check Config for the CSV format sample.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
+                {questionBank.map((qb) => (
+                  <div
+                    key={qb.id}
+                    className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-extrabold text-[#F5B942]">
+                        Q.{qb.questionNo} · {qb.format.toUpperCase()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleLaunchBankItem(qb)}
+                        className="px-2.5 py-1 rounded-lg bg-[#10B981] text-[#0B1220] text-[11px] font-extrabold cursor-pointer"
+                      >
+                        One-Tap Launch
+                      </button>
+                    </div>
+                    <p className="text-xs font-semibold line-clamp-2">{qb.prompt}</p>
+                    <p className="text-[11px] text-[#10B981] font-bold">Key: {qb.correctAnswer}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: LIVE ANALYTICS & LEADERBOARD CONTROLS */}
+      {activeTab === 'analytics' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Left: Vote Distribution + Fastest Finger */}
+          <div className="lg:col-span-6 space-y-5">
+            <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-extrabold">Live Distribution (Q.{currentQ})</h2>
+                <span className="text-xs text-slate-400">{ytPollStatus}</span>
+              </div>
+              <p className="text-xs font-extrabold text-amber-600 dark:text-[#F5B942] tabular-nums">
+                Total Votes: {aggregated.counts.total} (Web: {aggregated.counts.portal} • YT Chat:{' '}
+                {aggregated.counts.ytChat})
+              </p>
+
+              <div className="space-y-2.5">
+                {OPTIONS.map((opt) => {
+                  const cnt = aggregated.counts[opt];
+                  const pct = aggregated.counts.total > 0 ? Math.round((cnt / aggregated.counts.total) * 100) : 0;
+                  const isKey = (activeKeyEntry?.correctOption || manualCorrectText) === opt;
+                  return (
+                    <div key={opt} className="space-y-1">
+                      <div className="flex justify-between text-xs font-bold tabular-nums">
+                        <span className={isKey ? 'text-[#10B981]' : ''}>
+                          Option {opt} {isKey ? '(Key)' : ''}
+                        </span>
+                        <span>
+                          {cnt} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="w-full h-3 rounded-lg bg-slate-100 dark:bg-[#0B1220] overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            isKey ? 'bg-[#10B981]' : 'bg-[#F5B942]'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+              <h3 className="text-sm font-extrabold flex items-center gap-1.5">
+                <Zap className="w-4 h-4 text-[#F5B942]" />
+                Fastest Finger First (Q.{currentQ})
+              </h3>
+              {aggregated.fastest.length === 0 ? (
+                <p className="text-xs text-slate-400">Waiting for votes...</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {aggregated.fastest.map((f, idx) => {
+                    const maxMs = Math.max(...aggregated.fastest.map((x) => x.responseMs), 1000);
+                    const pct = Math.max(10, Math.round((f.responseMs / maxMs) * 100));
+                    return (
+                      <div key={`${f.name}_${idx}`} className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className="truncate">
+                            #{idx + 1} {f.name} ({f.source === 'yt_chat' ? 'YT' : 'Portal'} · {f.option})
+                          </span>
+                          <span className="text-[#10B981] tabular-nums">{formatSeconds(f.responseMs)}</span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-[#0B1220] overflow-hidden">
+                          <div className="h-full bg-[#10B981] rounded-full" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Top 10 Admin Leaderboard + Row Delete + Clear Leaderboard + Most Missed Questions */}
+          <div className="lg:col-span-6 space-y-5">
+            <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-extrabold">Live Leaderboard ({leaderboard.length})</h3>
+                {leaderboard.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearEntireLeaderboard}
+                    className="px-2.5 py-1 rounded-lg bg-[#F43F5E] text-white text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Reset Leaderboard
+                  </button>
+                )}
+              </div>
+
+              {leaderboard.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4 text-center">
+                  No rankings yet. Scores will appear here once the first live poll begins.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-[#253553] max-h-60 overflow-y-auto">
+                  {leaderboard.slice(0, 20).map((entry, idx) => (
+                    <div key={entry.userId} className="py-2 flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold truncate">
+                        #{idx + 1} {entry.displayName}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-extrabold text-amber-600 dark:text-[#F5B942] tabular-nums">
+                          {entry.totalPoints} PTS · {formatSeconds(entry.avgResponseMs)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteLeaderboardRow(entry.userId, entry.displayName)}
+                          title={`Delete ${entry.displayName}`}
+                          className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-[#0B1220] border border-[#253553] text-[#F43F5E] flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200 dark:border-[#253553]">
+                <button
+                  type="button"
+                  onClick={() => exportLeaderboardToCsv(leaderboard, session?.title || 'quiz')}
+                  className="py-2.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold text-[#10B981] flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportPdfReport}
+                  className="py-2.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs font-bold text-[#F5B942] flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  PDF Report
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveClassHistory}
+                  className="py-2.5 rounded-xl bg-[#10B981] text-[#0B1220] text-xs font-extrabold flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save History
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetFullSession}
+                  className="py-2.5 rounded-xl bg-slate-100 dark:bg-[#0B1220] border border-[#F43F5E] text-[#F43F5E] text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Session
+                </button>
+              </div>
+              {historyFeedback && <p className="text-xs font-bold text-[#10B981]">{historyFeedback}</p>}
+            </div>
+
+            {/* Most Missed Questions (< 40% Accuracy) */}
+            <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-2.5">
+              <h3 className="text-sm font-extrabold flex items-center gap-1.5 text-[#F43F5E]">
+                <AlertTriangle className="w-4 h-4" />
+                Most Missed Questions (&lt; 40% Accuracy)
+              </h3>
+              {missedQuestions.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  No low-accuracy questions flagged yet in this session.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {missedQuestions.map((mq) => (
+                    <div
+                      key={mq.questionNo}
+                      className="bg-slate-50 dark:bg-[#0B1220] border border-[#F43F5E]/40 rounded-xl p-2.5 flex items-center justify-between text-xs"
+                    >
+                      <span className="font-bold truncate">
+                        Q.{mq.questionNo}: {mq.prompt}
+                      </span>
+                      <span className="font-extrabold text-[#F43F5E] tabular-nums shrink-0">
+                        {mq.accuracyPct}% ({mq.correctVotes}/{mq.totalVotes})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {classHistory.length > 0 && (
+                <p className="text-[11px] text-slate-400 pt-1">
+                  {classHistory.length} past session(s) archived in Live Class History.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: REGISTERED STUDENTS MANAGER (GMAIL USERS, BLOCK/UNBLOCK, POINTS ADJUSTER, DELETE) */}
+      {activeTab === 'students' && (
+        <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-extrabold flex items-center gap-2">
+                <Users className="w-4 h-4 text-[#F5B942]" />
+                Registered Students ({students.length})
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Real-time directory of Gmail-authenticated students. Block/unblock accounts, adjust points, or export CSV.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setMinZeroFloor((f) => !f)}
+                className={`px-3 py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                  minZeroFloor
+                    ? 'bg-[#10B981] border-[#10B981] text-[#0B1220]'
+                    : 'bg-slate-100 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
+                }`}
+              >
+                Min 0 Floor: {minZeroFloor ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => exportRegisteredStudentsCsv(students, leaderboardByUid)}
+                className="px-3.5 py-2 rounded-xl bg-[#F5B942] text-[#0B1220] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export CSV
+              </button>
+            </div>
+          </div>
+
+          {/* Search + Status Filter */}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={studentSearch}
+                onChange={(e) => setStudentSearch(e.target.value)}
+                placeholder="Search student name or Gmail..."
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {(['all', 'active', 'blocked'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStudentStatusFilter(st)}
+                  className={`px-3 py-2 rounded-xl text-xs font-extrabold capitalize cursor-pointer ${
+                    studentStatusFilter === st
+                      ? 'bg-[#F5B942] text-[#0B1220]'
+                      : 'bg-slate-100 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553]'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {studentFeedback && (
+            <div className="text-xs font-bold text-[#10B981] bg-slate-50 dark:bg-[#0B1220] border border-[#10B981]/50 rounded-xl px-3.5 py-2.5">
+              {studentFeedback}
+            </div>
+          )}
+
+          {filteredStudents.length === 0 ? (
+            <div className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-8 text-center text-xs text-slate-400">
+              {students.length === 0
+                ? 'No registered students yet. Students appear here automatically as soon as they sign in with Gmail.'
+                : 'No students match your current search or filter.'}
+            </div>
+          ) : (
+            <div className="space-y-3 max-h-[620px] overflow-y-auto pr-1">
+              {filteredStudents.map((st) => {
+                const lbInfo = leaderboardByUid.get(st.uid);
+                const pts = lbInfo?.points ?? 0;
+                const rank = lbInfo?.rank ?? null;
+                const reasonLog = lbInfo?.entry.lastAdjustReason;
+                const isBlockedStudent = st.status === 'blocked';
+                const customVal = customDeltaByUid[st.uid] ?? '';
+                const reasonVal = adjustReasonByUid[st.uid] ?? '';
+
+                return (
+                  <div
+                    key={st.uid}
+                    className={`rounded-2xl border p-4 space-y-3 ${
+                      isBlockedStudent
+                        ? 'bg-rose-50 dark:bg-[#0B1220] border-[#F43F5E]'
+                        : 'bg-slate-50 dark:bg-[#0B1220] border-slate-200 dark:border-[#253553]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {st.photoURL ? (
+                          <img
+                            src={st.photoURL}
+                            alt={st.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-10 h-10 rounded-xl object-cover border border-[#F5B942] shrink-0"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-xl bg-[#131D31] border border-[#253553] text-[#F5B942] font-extrabold text-sm flex items-center justify-center shrink-0">
+                            {(st.displayName || 'S').charAt(0).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-extrabold truncate">{st.displayName}</p>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase ${
+                                isBlockedStudent
+                                  ? 'bg-[#F43F5E] text-white'
+                                  : 'bg-[#10B981] text-[#0B1220]'
+                              }`}
+                            >
+                              {isBlockedStudent ? 'Blocked' : 'Active'}
+                            </span>
+                            {st.uid === user?.uid && (
+                              <span className="px-2 py-0.5 rounded-md bg-[#F5B942] text-[#0B1220] text-[10px] font-extrabold">
+                                OWNER
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{st.email}</p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="text-right tabular-nums">
+                          <p className="text-sm font-extrabold text-amber-600 dark:text-[#F5B942]">{pts} PTS</p>
+                          <p className="text-[11px] text-slate-400">Rank {rank ? `#${rank}` : '--'}</p>
+                        </div>
+
+                        {st.uid !== user?.uid && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleBlockStudent(st)}
+                              className={`px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer ${
+                                isBlockedStudent
+                                  ? 'bg-[#10B981] text-[#0B1220]'
+                                  : 'bg-[#F43F5E] text-white'
+                              }`}
+                            >
+                              {isBlockedStudent ? (
+                                <>
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  Unblock
+                                </>
+                              ) : (
+                                <>
+                                  <Ban className="w-3.5 h-3.5" />
+                                  Block
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteStudent(st)}
+                              title={`Delete ${st.displayName}`}
+                              className="px-2.5 py-2 rounded-xl bg-white dark:bg-[#131D31] border border-[#F43F5E] text-[#F43F5E] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Points Adjuster Row */}
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-[#253553]">
+                      <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                        Adjust Points:
+                      </span>
+                      {[10, 50, -10, -50].map((delta) => (
+                        <button
+                          key={delta}
+                          type="button"
+                          onClick={() => handleAdjustStudentPoints(st, delta)}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-extrabold tabular-nums cursor-pointer ${
+                            delta > 0
+                              ? 'bg-[#10B981] text-[#0B1220]'
+                              : 'bg-white dark:bg-[#131D31] border border-[#F43F5E] text-[#F43F5E]'
+                          }`}
+                        >
+                          {delta > 0 ? `+${delta}` : delta}
+                        </button>
+                      ))}
+
+                      <input
+                        type="number"
+                        value={customVal}
+                        onChange={(e) =>
+                          setCustomDeltaByUid((prev) => ({ ...prev, [st.uid]: e.target.value }))
+                        }
+                        placeholder="+/- PTS"
+                        className="w-20 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs font-bold text-center tabular-nums"
+                      />
+                      <input
+                        type="text"
+                        value={reasonVal}
+                        onChange={(e) =>
+                          setAdjustReasonByUid((prev) => ({ ...prev, [st.uid]: e.target.value }))
+                        }
+                        placeholder="Optional reason note..."
+                        className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const num = Number(customVal);
+                          if (Number.isFinite(num) && num !== 0) {
+                            void handleAdjustStudentPoints(st, Math.round(num));
+                            setCustomDeltaByUid((prev) => ({ ...prev, [st.uid]: '' }));
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#F5B942] text-[#0B1220] text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Apply
+                      </button>
+                    </div>
+
+                    {reasonLog && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Last adjustment: <span className="font-semibold">{reasonLog}</span>
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 6: MODERATION, ANNOUNCEMENTS & DOUBTS */}
+      {activeTab === 'moderation' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-4">
+            <h2 className="text-sm font-extrabold">Teacher Announcement & Chat Moderation</h2>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                Pinned Teacher Announcement Bar
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={announcementInput}
+                  onChange={(e) => setAnnouncementInput(e.target.value)}
+                  placeholder="e.g., Next test on Sunday 7 PM — Revise Tense rules!"
+                  className="flex-1 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleUpdateSessionField({ pinnedAnnouncement: announcementInput.trim().slice(0, 300) })
+                  }
+                  className="px-4 py-2.5 rounded-xl bg-[#F5B942] text-[#0B1220] text-xs font-extrabold cursor-pointer"
+                >
+                  Pin Live
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-500 dark:text-slate-300">
+                Profanity Filter Words (comma-separated)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={profanityInput}
+                  onChange={(e) => setProfanityInput(e.target.value)}
+                  className="flex-1 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleUpdateSessionField({
+                      profanityList: profanityInput
+                        .split(',')
+                        .map((w) => w.trim().toLowerCase())
+                        .filter(Boolean)
+                        .slice(0, 100),
+                    })
+                  }
+                  className="px-4 py-2.5 rounded-xl bg-[#10B981] text-[#0B1220] text-xs font-extrabold cursor-pointer"
+                >
+                  Save Filter
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-bold">Muted Chat Users ({session?.mutedUsers?.length || 0})</p>
+              <div className="flex flex-wrap gap-1.5">
+                {(session?.mutedUsers || []).map((u) => (
+                  <button
+                    key={u}
+                    type="button"
+                    onClick={() =>
+                      handleUpdateSessionField({
+                        mutedUsers: (session?.mutedUsers || []).filter((x) => x !== u),
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#0B1220] border border-[#F43F5E] text-xs font-bold text-[#F43F5E] cursor-pointer"
+                  >
+                    {u} × (Unmute)
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#131D31] border border-slate-200 dark:border-[#253553] rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-extrabold">
+                Student Doubts & Confusion Alerts ({raisedHandsCount} Hands Raised)
+              </h2>
+            </div>
+
+            {openDoubts.length === 0 ? (
+              <p className="text-xs text-slate-400">No unresolved student doubts right now.</p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {openDoubts.map((d) => (
+                  <div
+                    key={d.id}
+                    className="bg-slate-50 dark:bg-[#0B1220] border border-slate-200 dark:border-[#253553] rounded-xl p-3 flex items-start justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-[#F5B942]">{d.displayName}</p>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">{d.message}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        d.id &&
+                        updateDoc(doc(db, 'sessions', sessionId, 'doubts', d.id), { resolved: true })
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#10B981] text-[#0B1220] text-[11px] font-extrabold shrink-0 cursor-pointer"
+                    >
+                      Resolve
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <SetupConfigModal isOpen={setupOpen} onClose={() => setSetupOpen(false)} />
+    </div>
+  );
+}

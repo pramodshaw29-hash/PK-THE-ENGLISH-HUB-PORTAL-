@@ -1,0 +1,8 @@
+{
+  "name": "P.K. THE ENGLISH HUB POLL",
+  "description": "Free live educational MCQ quiz and YouTube poll portal — रटो नहीं, सीखो!",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,458 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Bootstrapped connection test doc
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // STRICT OWNER-ONLY CHECK: locked exclusively to verified Owner email(s)
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in ['pramodshaw29@gmail.com'];
+    }
+
+    // Enforce server-side Block/Unblock: blocked students cannot submit votes, doubts, or scores
+    function isNotBlocked() {
+      return isAdmin()
+        || !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked';
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'ytHandle', 'status', 'blockedReason', 'createdAt', 'updatedAt'])
+        && data.uid is string && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('ytHandle' in data) || (data.ytHandle is string && data.ytHandle.size() <= 80))
+        && (!('status' in data) || (data.status in ['active', 'blocked']))
+        && (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChannelConfig(data) {
+      return data.keys().hasAll(['channelTitle', 'activeSessionId', 'syncMode', 'updatedAt'])
+        && data.keys().hasOnly([
+          'channelId', 'channelTitle', 'channelHandle', 'channelUrl', 'avatarUrl',
+          'subscriberCount', 'activeVideoId', 'activeSessionId', 'syncMode',
+          'liveVideos', 'latestVideos', 'shorts', 'updatedAt'
+        ])
+        && data.channelTitle is string && data.channelTitle.size() >= 1 && data.channelTitle.size() <= 120
+        && data.activeSessionId is string && isValidId(data.activeSessionId)
+        && data.syncMode in ['api', 'manual', 'fallback']
+        && (!('channelId' in data) || (data.channelId is string && data.channelId.size() <= 64))
+        && (!('channelHandle' in data) || (data.channelHandle is string && data.channelHandle.size() <= 100))
+        && (!('channelUrl' in data) || (data.channelUrl is string && data.channelUrl.size() <= 300))
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500))
+        && (!('subscriberCount' in data) || (data.subscriberCount is string && data.subscriberCount.size() <= 40))
+        && (!('activeVideoId' in data) || (data.activeVideoId is string && data.activeVideoId.size() <= 32))
+        && (!('liveVideos' in data) || (data.liveVideos is list && data.liveVideos.size() <= 12 && (data.liveVideos.size() == 0 || data.liveVideos[0] is map)))
+        && (!('latestVideos' in data) || (data.latestVideos is list && data.latestVideos.size() <= 15 && (data.latestVideos.size() == 0 || data.latestVideos[0] is map)))
+        && (!('shorts' in data) || (data.shorts is list && data.shorts.size() <= 15 && (data.shorts.size() == 0 || data.shorts[0] is map)))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSecrets(data) {
+      return data.keys().hasAll(['updatedAt'])
+        && data.keys().hasOnly(['youtubeApiKey', 'adminEmail', 'chatPollIntervalMs', 'updatedAt'])
+        && (!('youtubeApiKey' in data) || (data.youtubeApiKey is string && data.youtubeApiKey.size() <= 128))
+        && (!('adminEmail' in data) || (data.adminEmail is string && data.adminEmail.size() <= 254))
+        && (!('chatPollIntervalMs' in data) || (data.chatPollIntervalMs is number && data.chatPollIntervalMs >= 3000 && data.chatPollIntervalMs <= 60000))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuizSession(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'isPollActive', 'currentQuestionNo',
+          'currentSlidePage', 'timerSeconds', 'pointsPerQuestion',
+          'showResult', 'revealedCorrectOption', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'videoId', 'videoTitle', 'videoDescription',
+          'scheduleText', 'sessionStatus', 'liveStartedAtMs',
+          'isPollActive', 'currentQuestionNo', 'currentSlidePage',
+          'pollStartedAt', 'pollStartedAtMs', 'timerSeconds', 'pointsPerQuestion',
+          'questionFormat', 'negativeMarking', 'negativePoints',
+          'blindMode', 'streakMultiplier', 'ytChatPollIntervalSec',
+          'mirrorChatDuringPollOff', 'deletedChatMessageIds',
+          'pinnedAnnouncement', 'explanationPopup', 'podiumVisible', 'mutedUsers',
+          'profanityList', 'questionStats', 'showResult', 'revealedCorrectOption',
+          'questionPrompt', 'counts', 'fastestResponders',
+          'confettiNonce', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && (!('videoId' in data) || (data.videoId is string && data.videoId.size() <= 32))
+        && (!('videoTitle' in data) || (data.videoTitle is string && data.videoTitle.size() <= 200))
+        && (!('videoDescription' in data) || (data.videoDescription is string && data.videoDescription.size() <= 5000))
+        && (!('scheduleText' in data) || (data.scheduleText is string && data.scheduleText.size() <= 300))
+        && (!('sessionStatus' in data) || (data.sessionStatus in ['idle', 'scheduled', 'live', 'recorded']))
+        && (!('liveStartedAtMs' in data) || (data.liveStartedAtMs is number && data.liveStartedAtMs >= 0))
+        && data.isPollActive is bool
+        && data.currentQuestionNo is int && data.currentQuestionNo >= 1 && data.currentQuestionNo <= 500
+        && data.currentSlidePage is int && data.currentSlidePage >= 1 && data.currentSlidePage <= 500
+        && (!('pollStartedAt' in data) || data.pollStartedAt is timestamp)
+        && (!('pollStartedAtMs' in data) || (data.pollStartedAtMs is number && data.pollStartedAtMs >= 0))
+        && data.timerSeconds is number && data.timerSeconds >= 5 && data.timerSeconds <= 300
+        && data.pointsPerQuestion is number && data.pointsPerQuestion >= 1 && data.pointsPerQuestion <= 1000
+        && (!('questionFormat' in data) || (data.questionFormat in ['mcq', 'true_false', 'multi_select', 'short_text']))
+        && (!('negativeMarking' in data) || (data.negativeMarking is bool))
+        && (!('negativePoints' in data) || (data.negativePoints is number && data.negativePoints >= 0 && data.negativePoints <= 100))
+        && (!('blindMode' in data) || (data.blindMode is bool))
+        && (!('streakMultiplier' in data) || (data.streakMultiplier is bool))
+        && (!('ytChatPollIntervalSec' in data) || (data.ytChatPollIntervalSec is number && data.ytChatPollIntervalSec >= 5 && data.ytChatPollIntervalSec <= 60))
+        && (!('mirrorChatDuringPollOff' in data) || (data.mirrorChatDuringPollOff is bool))
+        && (!('deletedChatMessageIds' in data) || (data.deletedChatMessageIds is list && data.deletedChatMessageIds.size() <= 200 && (data.deletedChatMessageIds.size() == 0 || data.deletedChatMessageIds[0] is string)))
+        && (!('pinnedAnnouncement' in data) || (data.pinnedAnnouncement is string && data.pinnedAnnouncement.size() <= 300))
+        && (!('explanationPopup' in data) || (data.explanationPopup is string && data.explanationPopup.size() <= 600))
+        && (!('podiumVisible' in data) || (data.podiumVisible is bool))
+        && (!('mutedUsers' in data) || (data.mutedUsers is list && data.mutedUsers.size() <= 100 && (data.mutedUsers.size() == 0 || data.mutedUsers[0] is string)))
+        && (!('profanityList' in data) || (data.profanityList is list && data.profanityList.size() <= 100 && (data.profanityList.size() == 0 || data.profanityList[0] is string)))
+        && (!('questionStats' in data) || (data.questionStats is map))
+        && data.showResult is bool
+        && data.revealedCorrectOption is string && data.revealedCorrectOption.size() <= 100
+        && (!('questionPrompt' in data) || (data.questionPrompt is string && data.questionPrompt.size() <= 400))
+        && (!('counts' in data) || (data.counts is map && data.counts.keys().hasOnly(['A', 'B', 'C', 'D', 'TRUE', 'FALSE', 'portal', 'ytChat', 'total'])))
+        && (!('fastestResponders' in data) || (data.fastestResponders is list && data.fastestResponders.size() <= 12 && (data.fastestResponders.size() == 0 || data.fastestResponders[0] is map)))
+        && (!('confettiNonce' in data) || (data.confettiNonce is int && data.confettiNonce >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPollAnswer(data) {
+      return data.keys().hasAll(['userId', 'displayName', 'questionNo', 'option', 'source', 'responseMs', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'questionNo', 'option', 'selectedOptions', 'textAnswer', 'source', 'responseMs', 'submittedAt', 'createdAt'])
+        && data.userId is string && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.questionNo is int && data.questionNo >= 1 && data.questionNo <= 500
+        && data.option in ['A', 'B', 'C', 'D', 'TRUE', 'FALSE', 'TEXT']
+        && (!('selectedOptions' in data) || (data.selectedOptions is list && data.selectedOptions.size() <= 4 && (data.selectedOptions.size() == 0 || data.selectedOptions[0] is string)))
+        && (!('textAnswer' in data) || (data.textAnswer is string && data.textAnswer.size() <= 100))
+        && data.source in ['portal', 'yt_chat']
+        && data.responseMs is number && data.responseMs >= 0 && data.responseMs <= 300000
+        && (!('submittedAt' in data) || data.submittedAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll([
+          'userId', 'displayName', 'totalPoints', 'correctCount', 'answeredCount',
+          'currentStreak', 'bestStreak', 'avgResponseMs', 'fastestMs',
+          'lastScoredQuestionNo', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'displayName', 'photoURL', 'source', 'totalPoints', 'correctCount',
+          'answeredCount', 'currentStreak', 'bestStreak', 'avgResponseMs',
+          'fastestMs', 'webFastestMs', 'webAvgResponseMs',
+          'lastScoredQuestionNo', 'lastAdjustReason', 'updatedAt'
+        ])
+        && data.userId is string && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('source' in data) || (data.source in ['portal', 'yt_chat', 'mixed']))
+        && data.totalPoints is number && data.totalPoints >= -10000 && data.totalPoints <= 1000000
+        && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 10000
+        && data.answeredCount is int && data.answeredCount >= 0 && data.answeredCount <= 10000
+        && data.currentStreak is int && data.currentStreak >= 0 && data.currentStreak <= 10000
+        && data.bestStreak is int && data.bestStreak >= 0 && data.bestStreak <= 10000
+        && data.avgResponseMs is number && data.avgResponseMs >= 0 && data.avgResponseMs <= 300000
+        && data.fastestMs is number && data.fastestMs >= 0 && data.fastestMs <= 300000
+        && (!('webFastestMs' in data) || (data.webFastestMs is number && data.webFastestMs >= 0 && data.webFastestMs <= 300000))
+        && (!('webAvgResponseMs' in data) || (data.webAvgResponseMs is number && data.webAvgResponseMs >= 0 && data.webAvgResponseMs <= 300000))
+        && data.lastScoredQuestionNo is int && data.lastScoredQuestionNo >= 0 && data.lastScoredQuestionNo <= 500
+        && (!('lastAdjustReason' in data) || (data.lastAdjustReason is string && data.lastAdjustReason.size() <= 200))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPortalChatMessage(data) {
+      return data.keys().hasAll(['userId', 'displayName', 'role', 'source', 'text', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'photoURL', 'role', 'source', 'text', 'createdAt'])
+        && data.userId is string && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.role in ['owner', 'student']
+        && data.source in ['portal', 'yt_chat']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAnswerKeySheet(data) {
+      return data.keys().hasAll(['entries', 'updatedAt'])
+        && data.keys().hasOnly(['entries', 'updatedAt'])
+        && data.entries is list && data.entries.size() <= 200
+        && (data.entries.size() == 0 || data.entries[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionBankSheet(data) {
+      return data.keys().hasAll(['items', 'updatedAt'])
+        && data.keys().hasOnly(['items', 'updatedAt'])
+        && data.items is list && data.items.size() <= 200
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatFeed(data) {
+      return data.keys().hasAll(['messages', 'updatedAt'])
+        && data.keys().hasOnly(['messages', 'updatedAt'])
+        && data.messages is list && data.messages.size() <= 50
+        && (data.messages.size() == 0 || data.messages[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentDoubt(data) {
+      return data.keys().hasAll(['userId', 'displayName', 'type', 'resolved', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'type', 'message', 'resolved', 'createdAt'])
+        && data.userId is string && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.type in ['raise_hand', 'doubt']
+        && (!('message' in data) || (data.message is string && data.message.size() <= 300))
+        && data.resolved is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClassHistoryRecord(data) {
+      return data.keys().hasAll(['title', 'totalQuestions', 'participantCount', 'savedAt'])
+        && data.keys().hasOnly([
+          'title', 'videoId', 'thumbnailUrl', 'description', 'status',
+          'startedAtIso', 'savedAtIso', 'totalQuestions', 'participantCount',
+          'topThree', 'missedQuestions', 'savedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && (!('videoId' in data) || (data.videoId is string && data.videoId.size() <= 32))
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 5000))
+        && (!('status' in data) || (data.status in ['live', 'recorded']))
+        && (!('startedAtIso' in data) || (data.startedAtIso is string && data.startedAtIso.size() <= 64))
+        && (!('savedAtIso' in data) || (data.savedAtIso is string && data.savedAtIso.size() <= 64))
+        && data.totalQuestions is int && data.totalQuestions >= 0 && data.totalQuestions <= 1000
+        && data.participantCount is int && data.participantCount >= 0 && data.participantCount <= 100000
+        && (!('topThree' in data) || (data.topThree is list && data.topThree.size() <= 5 && (data.topThree.size() == 0 || data.topThree[0] is map)))
+        && (!('missedQuestions' in data) || (data.missedQuestions is list && data.missedQuestions.size() <= 50 && (data.missedQuestions.size() == 0 || data.missedQuestions[0] is map)))
+        && data.savedAt is timestamp;
+    }
+
+    // Registered Students (/users/{userId}): strict owner/student isolation + Owner block/delete controls
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && (!('status' in incoming()) || incoming().status == 'active')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'ytHandle', 'status', 'blockedReason', 'updatedAt']))
+          || (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'ytHandle', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Portal Configuration
+    match /portal_config/channel {
+      allow get: if isSignedIn();
+      allow create, update: if isAdmin()
+        && isValidChannelConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /portal_config/admin_secrets {
+      allow get: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidAdminSecrets(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Permanent Live Class History & Recorded Archive
+    match /class_history/{historyId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(historyId) && isAdmin()
+        && isValidClassHistoryRecord(incoming())
+        && incoming().savedAt == request.time;
+      allow delete: if isValidId(historyId) && isAdmin();
+    }
+
+    // Quiz Sessions (Poll Control strictly Owner-only)
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(sessionId) && isAdmin()
+        && isValidQuizSession(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId) && isAdmin()
+        && isValidQuizSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(sessionId) && isAdmin();
+
+      // Immutable single-vote records per question (Only active LIVE sessions & non-blocked students)
+      match /answers/{answerId} {
+        allow get: if isValidId(sessionId) && isValidId(answerId)
+          && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+        allow list: if isValidId(sessionId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+        allow create: if isValidId(sessionId) && isValidId(answerId)
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && isValidPollAnswer(incoming())
+          && incoming().createdAt == request.time
+          && (!('submittedAt' in incoming()) || incoming().submittedAt == request.time)
+          && (
+            (isSignedIn()
+              && isNotBlocked()
+              && incoming().userId == request.auth.uid
+              && incoming().source == 'portal'
+              && (
+                answerId == ('q' + string(incoming().questionNo) + '_web_' + request.auth.uid)
+                || answerId == ('q' + string(incoming().questionNo) + '_' + request.auth.uid)
+              )
+              && get(/databases/$(database)/documents/sessions/$(sessionId)).data.isPollActive == true
+              && get(/databases/$(database)/documents/sessions/$(sessionId)).data.sessionStatus == 'live'
+              && get(/databases/$(database)/documents/sessions/$(sessionId)).data.currentQuestionNo == incoming().questionNo)
+            || isAdmin()
+          );
+        allow update, delete: if isValidId(sessionId) && isValidId(answerId) && isAdmin();
+      }
+
+      // Public session leaderboard (Owner can adjust points, delete individuals, or reset all)
+      match /leaderboard/{userId} {
+        allow get: if isValidId(sessionId) && isValidId(userId) && isSignedIn();
+        allow list: if isValidId(sessionId) && isSignedIn();
+        allow create: if isValidId(sessionId) && isValidId(userId)
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && (isAdmin() || (isOwner(userId) && isNotBlocked()))
+          && isValidLeaderboardEntry(incoming())
+          && incoming().userId == userId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(sessionId) && isValidId(userId)
+          && (isAdmin() || (isOwner(userId) && isNotBlocked()))
+          && isValidLeaderboardEntry(incoming())
+          && incoming().userId == existing().userId
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoURL', 'source', 'totalPoints', 'correctCount', 'answeredCount',
+              'currentStreak', 'bestStreak', 'avgResponseMs', 'fastestMs',
+              'webFastestMs', 'webAvgResponseMs', 'lastScoredQuestionNo', 'updatedAt'
+            ])
+            && incoming().answeredCount <= existing().answeredCount + 1
+            && incoming().correctCount <= existing().correctCount + 1
+            && incoming().totalPoints <= existing().totalPoints + 10000
+            && (
+              incoming().lastScoredQuestionNo > existing().lastScoredQuestionNo ||
+              (incoming().answeredCount == existing().answeredCount && incoming().totalPoints == existing().totalPoints && incoming().correctCount == existing().correctCount)
+            ))
+          );
+        allow delete: if isValidId(sessionId) && isValidId(userId) && isAdmin();
+      }
+
+      // Built-in mobile-friendly Portal Chat (enabled in scheduled waiting room + live sessions only)
+      match /portal_chat/{messageId} {
+        allow get: if isValidId(sessionId) && isValidId(messageId) && isSignedIn();
+        allow list: if isValidId(sessionId) && isSignedIn();
+        allow create: if isValidId(sessionId) && isValidId(messageId)
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && isSignedIn()
+          && isNotBlocked()
+          && isValidPortalChatMessage(incoming())
+          && incoming().userId == request.auth.uid
+          && (incoming().role == 'student' || isAdmin())
+          && incoming().createdAt == request.time
+          && (
+            isAdmin()
+            || (
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.sessionStatus in ['scheduled', 'live']
+              && (
+                !('mutedUsers' in get(/databases/$(database)/documents/sessions/$(sessionId)).data)
+                || !(request.auth.uid in get(/databases/$(database)/documents/sessions/$(sessionId)).data.mutedUsers)
+              )
+            )
+          );
+        allow update, delete: if isValidId(sessionId) && isValidId(messageId) && isAdmin();
+      }
+
+      // Student Raise Hand & Doubts
+      match /doubts/{doubtId} {
+        allow get: if isValidId(sessionId) && isValidId(doubtId)
+          && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+        allow list: if isValidId(sessionId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+        allow create: if isValidId(sessionId) && isValidId(doubtId)
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && isSignedIn()
+          && isNotBlocked()
+          && isValidStudentDoubt(incoming())
+          && incoming().userId == request.auth.uid
+          && incoming().resolved == false
+          && incoming().createdAt == request.time;
+        allow update, delete: if isValidId(sessionId) && isValidId(doubtId) && isAdmin();
+      }
+
+      // Owner-only Answer Key sheet
+      match /answer_key/sheet {
+        allow get, create, update, delete: if isValidId(sessionId) && isAdmin()
+          && (request.method == 'get' || request.method == 'delete' || (
+            isValidAnswerKeySheet(incoming()) && incoming().updatedAt == request.time
+          ));
+      }
+
+      // Owner-only Question Bank
+      match /question_bank/items {
+        allow get, create, update, delete: if isValidId(sessionId) && isAdmin()
+          && (request.method == 'get' || request.method == 'delete' || (
+            isValidQuestionBankSheet(incoming()) && incoming().updatedAt == request.time
+          ));
+      }
+
+      // Synced YouTube Live Chat (capped 50 messages)
+      match /chat_feed/latest {
+        allow get: if isValidId(sessionId) && isSignedIn();
+        allow create, update: if isValidId(sessionId) && isAdmin()
+          && isValidChatFeed(incoming())
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(sessionId) && isAdmin();
+      }
+    }
+  }
+}
